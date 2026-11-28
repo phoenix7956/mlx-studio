@@ -1,8 +1,40 @@
 import os, sys, time, json, urllib.parse, urllib.request, urllib.error
+import fcntl
 # 内核 现在 跑 在 11251 (11250 那 条 老 plist 已经 不用 了) —— 
 # 端口 写 死 11250 的 时候, 跑批 直接 "Connection refused", 一 片 都 出 不 来.
 BASE = os.environ.get("MLX_BASE") or "http://127.0.0.1:11251"
 DONE=os.path.expanduser("~/.ours/mlx_server/done.json")
+BATCH_LOCK=os.path.expanduser("~/.ours/.mlx-batch.lock")
+
+
+def _take_batch_lock():
+    """**跑批 排他锁** —— 一台 机器 只 允许 一个 跑批.
+
+    为什么: 之前 点 两次 「批量出片」 就会 起 **两个** run_full.py —— 两个 都 往
+    同一个 视频 服务 发 请求, 画面 上 就是 "两个 在 跑". GPU 锁 会 让 它们 排队,
+    但 两个 批次 互相 插队, done.json 还会 互相 覆盖.
+    用 fcntl.flock: 进程 死 了 锁 自动 释放, 不会 留 死锁.
+    """
+    os.makedirs(os.path.dirname(BATCH_LOCK), exist_ok=True)
+    fh=open(BATCH_LOCK,"a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            fh.seek(0); who=fh.read().strip()
+        except Exception:
+            who=""
+        fh.close()
+        print("已经有 一个 跑批 在 跑 (%s) —— 一次 只 跑 一个, 不 起 第二个." % (who or "未知"),
+              file=sys.stderr, flush=True)
+        sys.exit(3)
+    try:
+        fh.seek(0); fh.truncate()
+        fh.write("%d %s\n" % (os.getpid(), time.strftime("%H:%M:%S")))
+        fh.flush()
+    except Exception:
+        pass
+    return fh
 def load_done():
     try:
         d=json.load(open(DONE))
@@ -45,6 +77,7 @@ def parse_shots(path):
             out.append(l)
     return out
 def main():
+    _batch_fh=_take_batch_lock()      # 一次 只 跑 一个 跑批 (见 _take_batch_lock)
     P=read_params()
     shots=P.get("shots",["/tmp/mv_zh_shots.txt","/tmp/mv_en_shots.txt"])
     # 每 个 脚 本 自 成 一 组, 组 名 取 文 件 名 干 (去 掉 _shots.txt 尾 缀)

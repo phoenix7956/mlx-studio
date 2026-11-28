@@ -446,6 +446,29 @@ def generate(prompt, lyrics="", duration=60.0, instrumental=False,
     req = {"id": uuid.uuid4().hex, "cmd": "generate",
            "prompt": _compose_prompt(prompt, bpm, keyscale, language),
            "options": options}
+    # ⚠ 全局 GPU 排他 —— 出歌 的 GPU 活儿 跑 在 **子进程** 里 (engine_service),
+    #   不 拿 这 把 跨进程 锁 的话, 它 会 和 视频/图片 **同时** 抢 GPU.
+    #   用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
+    #   (锁 是 可重入 的 -> 从 服务端 的 出歌 路径 调 进来 时 不会 自死锁.)
+    try:
+        import mlx_mem as _mm
+        _gpu_guard = _mm.gpu_lock("出歌", timeout=1800)
+        _gpu_guard.__enter__()
+    except Exception:
+        _gpu_guard = None
+    try:
+        return _generate_locked(req, timeout, sp)
+    finally:
+        if _gpu_guard is not None:
+            try:
+                _gpu_guard.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
+def _generate_locked(req, timeout, sp):
+    """真正 的 出歌 等待 —— 调用方 已经 拿 好 GPU 锁."""
+    timeout = timeout or 1800
     with _lock:
         try:
             _proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")

@@ -563,7 +563,7 @@ def works(token=None, page=1, page_size=100):
             "local_count": len(local), "online_count": 0}
 
 
-def batch(items, out_dir=None, concurrency=2, model=None, backend="mlx"):
+def batch(items, out_dir=None, concurrency=1, model=None, backend="mlx"):
     """批量 出歌 —— 后台 跑, 返回 job_id. 进度 用 batch_status 查."""
     if isinstance(items, dict):
         items = items.get("items") or []
@@ -610,7 +610,11 @@ def batch(items, out_dir=None, concurrency=2, model=None, backend="mlx"):
 
     def _run():
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=max(1, min(4, int(concurrency or 1)))) as ex:
+        # ⚠ **只 允许 1 个** —— 用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
+        #   出歌 的 GPU 活儿 在 子进程 里; 两个 同时 跑 = 两 个 进程 抢 GPU =
+        #   显存 叠加 → 撞 压缩器 → 每 首 都 慢 5-10 倍 (249 实测).
+        #   参数 里 传 concurrency 也 **不 生效** —— 故意 写死 1.
+        with ThreadPoolExecutor(max_workers=1) as ex:
             futs = [(i, ex.submit(_one, it, i + 1)) for i, it in enumerate(items)]
             for _i, f in futs:
                 try:

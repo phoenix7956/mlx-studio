@@ -1920,14 +1920,26 @@ class H(BaseHTTPRequestHandler):
         else:
             # 闭源 契约: 未知 端点 -> {"error":{"message":"Unknown endpoint","type":"not_found","code":404}}
             self._j({"error":{"message":"Unknown endpoint","type":"not_found","code":404}},404)
+    def _gpu_serial(self,tag,timeout=None):
+        """**全局 GPU 排他** —— 用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
+
+        和 出片 用 **同一个** 跨进程 锁 文件 (`mlx_mem.gpu_lock`) → 视频 / 图片 /
+        音乐 / 大模型 互相 排队, 跨 进程 也 排队 (server + 探针 + 跑批 脚本).
+        锁 是 **可重入** 的 → 出片 路径 里 顺带 调 load() 不会 自死锁.
+        """
+        return mlx_mem.gpu_lock(tag, timeout=(VIDEO_WAIT_MAX if timeout is None else timeout))
+
     def _run_image(self,prompt,out,w,h,steps,seed,local_out=None):
-        t0=time.time()
-        self.srv.load("image", self.srv._image_mid_pref or None)
-        self.srv._image_running+=1
-        try:
-            self.srv.engines["image"].generate(prompt,out=out,width=w,height=h,steps=steps,seed=seed)
-        finally:
-            self.srv._image_running-=1
+        # 全局 串行 —— 用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
+        # 图片 和 视频 用 **同一个** 跨进程 锁: 视频 出片 时, 图片 一律 排队.
+        with self._gpu_serial("图片"):
+            t0=time.time()
+            self.srv.load("image", self.srv._image_mid_pref or None)
+            self.srv._image_running+=1
+            try:
+                self.srv.engines["image"].generate(prompt,out=out,width=w,height=h,steps=steps,seed=seed)
+            finally:
+                self.srv._image_running-=1
         sec=round(time.time()-t0,1)
         self.srv.touch("image")
         with self.srv.metrics_lock:
@@ -1945,7 +1957,8 @@ class H(BaseHTTPRequestHandler):
                 fr=f"file://{local_path}"
         self._j(self._fix_urls({"url":fr,"sec":sec,"unloaded":False}))
     def _run_music(self,prompt,lyrics="",lang="en",sec="30",local_out=None):
-        out=self.srv._music(prompt,sec,lyrics=lyrics,lang=lang)
+        with self._gpu_serial("音乐"):
+            out=self.srv._music(prompt,sec,lyrics=lyrics,lang=lang)
         self.srv.touch("music")
         with self.srv.metrics_lock:
             if out and "url" in out: self.srv.gen_count+=1
@@ -1960,16 +1973,18 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(lp): out={"url":f"file://{lp}","sec":out.get("sec"),"lyrics":bool(lyrics)}
         self._j(self._fix_urls(out) if out else {"error":"无 结 果"}, 200 if (out and "url" in out) else 502)
     def _run_llm(self,prompt):
-        self.srv.load("llm")
-        out=self.srv.engines["llm"].generate(prompt)
+        with self._gpu_serial("大模型"):
+            self.srv.load("llm")
+            out=self.srv.engines["llm"].generate(prompt)
         self.srv.touch("llm")
         self._j({"reply":out,"unloaded":False})
     def _run_responses(self,prompt):
-        self.srv.load("llm")
-        try:
-            r=self.srv.engines["llm"].generate(prompt)
-        except Exception as e:
-            self._j({"error":str(e)},503); return
+        with self._gpu_serial("大模型"):
+            self.srv.load("llm")
+            try:
+                r=self.srv.engines["llm"].generate(prompt)
+            except Exception as e:
+                self._j({"error":str(e)},503); return
         self.srv.touch("llm")
         self._j({"output":[{"type":"message","content":[{"type":"output_text","text":r}]}]})
     # ---------- WS /v1/responses (闭源 有 这 个 端点) ----------
@@ -2282,7 +2297,9 @@ class H(BaseHTTPRequestHandler):
             else:
                 try:
                     # mid 传 进去 —— 装 的 是 用户 点 的 那 一个 模型, 不 是 默认 那个
-                    self.srv.load(kind,mid=mid); self.srv.touch(kind)
+                    # 装 模型 = 占 GPU 显存 → 也 要 排队 (出片 时 别 硬塞 一个进去).
+                    with self._gpu_serial("装模型",timeout=VIDEO_WAIT_MAX):
+                        self.srv.load(kind,mid=mid); self.srv.touch(kind)
                 except MemGuardError as e:
                     self._j({"error":{"message":str(e),"type":"server_error","code":503}},503); return
                 except Exception as e:
@@ -2443,14 +2460,15 @@ class H(BaseHTTPRequestHandler):
         except Exception: w,h=1344,768
         out=outputs.path_for("image","mx_v1img","png")
         t0=time.time()
-        mid=b.get("model") or self.srv._image_mid_pref or None
-        self.srv.load("image", mid)
-        _st=int(b.get("steps",0) or 0)
-        self.srv._image_running+=1
-        try:
-            self.srv.engines["image"].generate(prompt,out=out,width=w,height=h,steps=_st,seed=int(b.get("seed",0)))
-        finally:
-            self.srv._image_running-=1
+        with self._gpu_serial("图片"):
+            mid=b.get("model") or self.srv._image_mid_pref or None
+            self.srv.load("image", mid)
+            _st=int(b.get("steps",0) or 0)
+            self.srv._image_running+=1
+            try:
+                self.srv.engines["image"].generate(prompt,out=out,width=w,height=h,steps=_st,seed=int(b.get("seed",0)))
+            finally:
+                self.srv._image_running-=1
         sec=round(time.time()-t0,1)
         self.srv.touch("image")
         with self.srv.metrics_lock:
@@ -2467,7 +2485,8 @@ class H(BaseHTTPRequestHandler):
         sec=str(b.get("duration_seconds",b.get("seconds",30)))
         lyrics=(b.get("lyrics") or "")
         lang=b.get("lang","en")
-        out=self.srv._music(prompt,sec,lyrics=lyrics,lang=lang)
+        with self._gpu_serial("音乐"):
+            out=self.srv._music(prompt,sec,lyrics=lyrics,lang=lang)
         self.srv.touch("music")
         with self.srv.metrics_lock:
             if out and "url" in out: self.srv.gen_count+=1
@@ -2531,22 +2550,24 @@ class H(BaseHTTPRequestHandler):
         for m in reversed(msgs):
             if m.get("role")=="user":
                 c=m.get("content"); prompt=c if isinstance(c,str) else " ".join(x.get("text","") for x in c if isinstance(x,dict)); break
-        self.srv.load("llm")
-        try:
-            reply=self.srv.engines["llm"].generate(prompt or "hello")
-        except Exception as e:
-            self._j({"error":str(e)},503); return
+        with self._gpu_serial("大模型"):
+            self.srv.load("llm")
+            try:
+                reply=self.srv.engines["llm"].generate(prompt or "hello")
+            except Exception as e:
+                self._j({"error":str(e)},503); return
         self.srv.touch("llm")
         self._j({"choices":[{"message":{"role":"assistant","content":reply}}]})
     def _run_responses_v1(self,b):
         inp=b.get("input","")
         if isinstance(inp,list):
             inp=" ".join(x.get("text","") if isinstance(x,dict) else str(x) for x in inp)
-        self.srv.load("llm")
-        try:
-            r=self.srv.engines["llm"].generate(inp or "hello")
-        except Exception as e:
-            self._j({"error":str(e)},503); return
+        with self._gpu_serial("大模型"):
+            self.srv.load("llm")
+            try:
+                r=self.srv.engines["llm"].generate(inp or "hello")
+            except Exception as e:
+                self._j({"error":str(e)},503); return
         self.srv.touch("llm")
         self._j({"output":[{"type":"message","content":[{"type":"output_text","text":r}]}]})
     def _video_body(self,q):

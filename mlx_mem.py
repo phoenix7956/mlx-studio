@@ -24,6 +24,7 @@ import os
 import subprocess
 import time
 import contextlib
+import threading
 
 
 def _gib(b):
@@ -150,6 +151,11 @@ class StallWatchdog:
         self._th = None
 
 
+# 进程 内 的 锁 状态 —— 用来 做 **可重入** (同 一个 线程 重复 拿 不 会 自死锁).
+_GPU_STATE = {"fh": None, "pid": None, "tid": None, "depth": 0}
+_GPU_STATE_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def gpu_lock(tag="", timeout=0.0, poll=0.5):
     """跨进程 **GPU 排他锁** —— 整台 机器 一次 只 允许 一个 进程 动 GPU.
@@ -159,7 +165,28 @@ def gpu_lock(tag="", timeout=0.0, poll=0.5):
 
     timeout > 0 : 等 那么 久 (秒), 等 不 到 就 抛 RuntimeError.
     timeout == 0: 不 等, 拿 不 到 就 立刻 抛 (调用方 自己 决定 怎么办).
+
+    ⚠ 2026-11-29: **可重入** —— 同 一个 线程 重复 拿 不会 自死锁.
+    为什么: 现在 **所有** 引擎 (视频/图片/音乐/LLM) 都 走 这 把 锁, 而 出片 的
+    路径 里 会 顺带 调 load() → 再 拿 一次 —— 不 可重入 就 死等.
+    不同 线程 / 不同 进程 之间 依然 **严格 互斥** (flock 语义 不变).
     """
+    # ① 可重入: 同 一个 线程 已经 拿 着 这 把 锁 -> 直接 放行
+    _tid = threading.get_ident()
+    _reentrant = False
+    with _GPU_STATE_LOCK:
+        if (_GPU_STATE["fh"] is not None and _GPU_STATE["tid"] == _tid
+                and _GPU_STATE["pid"] == os.getpid()):
+            _GPU_STATE["depth"] += 1
+            _reentrant = True
+    if _reentrant:
+        try:
+            yield
+        finally:
+            with _GPU_STATE_LOCK:
+                if _GPU_STATE["depth"] > 0:
+                    _GPU_STATE["depth"] -= 1
+        return
     path = gpu_lock_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -197,8 +224,18 @@ def gpu_lock(tag="", timeout=0.0, poll=0.5):
             fh.flush()
         except Exception:
             pass
+        with _GPU_STATE_LOCK:
+            _GPU_STATE["fh"] = fh
+            _GPU_STATE["pid"] = os.getpid()
+            _GPU_STATE["tid"] = _tid
+            _GPU_STATE["depth"] = 1
         yield
     finally:
+        with _GPU_STATE_LOCK:
+            _GPU_STATE["fh"] = None
+            _GPU_STATE["pid"] = None
+            _GPU_STATE["tid"] = None
+            _GPU_STATE["depth"] = 0
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         except Exception:
