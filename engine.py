@@ -187,6 +187,9 @@ class Engine:
         self._dit=None; self._te=None; self._vv=None; self._av=None
         self._te_has_vision=False
         self._te_needed_vision=False
+        # 出片 进度 回调 —— 服务端 把 它 接 到 StallWatchdog.note_progress.
+        # 每 完成 一个 去噪 步 调 一次 (i, 秒).
+        self.on_step_done=None
     def load(self):
         if self.pipe: return
         # 防反复 load 堆冷页: 先清干净旧引用再 load (上一轮 unload 没 flush 到 就 在 这 兜 底)
@@ -270,6 +273,11 @@ class Engine:
         #   常驻 15G 换 每 条 少 一 次 装载/释放 → 内存 平, 耗时 也 平.
         if _release_te_default() == "1":
             p.release_text_encoder=self._release_text_encoder
+        # 进度 回调: 每 完成 一个 去噪 步 调 一次 —— 给 服务端 的 StallWatchdog 用.
+        try:
+            p.on_step_done = self._step_done
+        except Exception:
+            pass
         # VAE 装卸 钩子 —— DiT 循环 期间 VAE 完全 用 不 上 (首帧 已经 编 完 了),
         # 下线 它 能 **省 9.7G 显存**, 而 这 9.7G 正好 是 "DiT 循环 的 激活 峰值"
         # 撞 上 macOS 压缩器 的 那 一 块.
@@ -286,6 +294,15 @@ class Engine:
             #   量化 文字塔 省 下 的 32G 够 一直 带着 它.
             print("[engine] VAE 常驻 (不放) —— 量化 文字塔 省下的 内存 够 用",
                   file=sys.stderr,flush=True)
+
+    def _step_done(self, i, dt):
+        """一个 去噪 步 完成 了 —— 转给 上层 (服务端 的 看门狗)."""
+        cb = self.on_step_done
+        if cb is not None:
+            try:
+                cb(i, dt)
+            except Exception:
+                pass
 
     def _release_text_encoder(self):
         """文字 塔 用 完 就 放 (下一 条 再 装)."""

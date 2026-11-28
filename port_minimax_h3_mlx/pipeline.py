@@ -91,6 +91,10 @@ class MiniMaxH3Pipeline:
         self.release_text_encoder = None   # 文字 编码 完 之后 调
         self.release_vae = None            # 首帧 编码 完 (VAE 最后 一次 用) 之后 调
         self.restore_vae = None            # 解码 之前 调
+        # 每 完成 一个 去噪 步 就 回调 一次 —— 给 StallWatchdog 当 "有 进展" 的 信号.
+        # ⚠ 没有 它 看门狗 只能 靠 GPU 利用率 猜, 而 那个 读数 在 纯 计算 负载 时
+        #   经常 是 0% -> 把 VAE 解码 误判 成 卡死 (249, 2026-11-28 踩过).
+        self.on_step_done = None
 
     @classmethod
     def from_pretrained(
@@ -384,6 +388,13 @@ class MiniMaxH3Pipeline:
             )
             mx.eval(video_rows, audio_rows)
             step_times.append(time.perf_counter() - started)
+            # 有 进展 了 —— 看门狗 靠 这个 重置 计时 (见 __init__ 里 的 on_step_done).
+            cb = getattr(self, "on_step_done", None)
+            if cb is not None:
+                try:
+                    cb(i + 1, step_times[-1])
+                except Exception:
+                    pass
             if verbose:
                 done = i + 1
                 mean = sum(step_times) / len(step_times)

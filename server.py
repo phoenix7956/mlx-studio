@@ -76,7 +76,9 @@ VIDEO_MAX_ROWS       = float(os.environ.get("MLX_VIDEO_MAX_ROWS", "28000"))
 # 帧 边 出 边 落盘 → 长片 (20 分钟 = 180 个 窗口) 的 内存 峰值 == 一 条 5 秒片.
 VIDEO_MAX_WINDOWS   = int(os.environ.get("MLX_VIDEO_MAX_WINDOWS", "240"))
 # GPU 连续 多少 秒 "一点 都 不 动" 就 判定 驱动 死等 —— 自杀 重启 (别 让 机器 卡 死).
-VIDEO_STALL_S       = float(os.environ.get("MLX_VIDEO_STALL_S", "120"))
+# ⚠ 300 秒, 不是 120: 正常 的 一步 最慢 实测 165 秒 (热 的 机器), 120 秒 会 把
+#   活得好好的 慢 步 也 当 成 卡死.
+VIDEO_STALL_S       = float(os.environ.get("MLX_VIDEO_STALL_S", "300"))
 
 # 路由 -> 会 用 到 的 引擎. 请求 进行 中 的 引擎 不能 被 置闲 卸载 (否则 会 跑到 一半 被 卸).
 PATH_KINDS = {
@@ -662,6 +664,12 @@ class Srv:
             raise
         # 死等 看门狗 —— GPU 长时间 一点 都 不 动 就 自杀 (launchd 会 重启 服务).
         # 以前 这种 情况 只能 人工 重启 ("不重启不行"); 现在 它 自己 恢复.
+        #
+        # ⚠ 信号 = **进度**, 不是 GPU 利用率: 每 完成 一个 去噪 步, 引擎 回调
+        #   note_progress() (见 engine.py 的 on_step_done). 之前 用 GPU 利用率,
+        #   而 Apple Silicon 上 那个 读数 在 纯 计算 负载 时 经常 是 0% →
+        #   VAE 解码 被 误判 成 卡死, 服务 自己 把 自己 杀了 (2026-11-28 实测).
+        #   阈值 300 秒: 正常 的 一步 最慢 实测 165 秒.
         _wd=None
         try:
             _wd=mlx_mem.StallWatchdog("出片",stall_s=VIDEO_STALL_S).start()
@@ -676,6 +684,13 @@ class Srv:
             # 视频 模型 (h3-4bit / wan2-ti2v-5b) —— 决定 用 哪个 引擎
             mid=(q.get("model") or [None])[0]
             self.load("video", mid)
+            # 把 进度 信号 接 给 看门狗
+            try:
+                _ve=self.engines.get("video")
+                if _ve is not None and _wd is not None:
+                    _ve.on_step_done=(lambda i,dt: _wd.note_progress())
+            except Exception:
+                pass
             t0=time.time()
             # 闭源 契约 的 扩展 参数: 画布 / 首尾 关键帧
             h_=q.get("height",[None])[0]; w_=q.get("width",[None])[0]
@@ -774,6 +789,13 @@ class Srv:
             try:
                 if _wd is not None:
                     _wd.stop()
+            except Exception:
+                pass
+            # 摘掉 进度 回调 —— 别 让 下 一 条 请求 往 一个 已 停 的 看门狗 上 报
+            try:
+                _ve=self.engines.get("video")
+                if _ve is not None:
+                    _ve.on_step_done=None
             except Exception:
                 pass
             self.video_lock.release()

@@ -80,8 +80,18 @@ class StallWatchdog:
         症状: GPU 利用率 0%, CPU 也 不 忙, mx.eval() 永远 等 不 到 完成 信号.
         以前 这 种 情况 只能 人工 重启 ("不重启不行") —— 现在 它 自己 恢复.
 
+    ⚠ 2026-11-28 修正 (249 实测 踩 坑):
+        第一版 用 **GPU 利用率** 当 信号 —— 不 行. Apple Silicon 上
+        ioreg 的 "Device Utilization %" 指的是 **显示** 那块 GPU, 纯 计算 负载
+        时 经常 读 0% (实测 满载 只 读 4%). 结果 **VAE 解码** 这种
+        "GPU 在 干活 但 读数 是 0" 的 阶段 被 误判 成 卡死 -> 服务 被 自己 杀了.
+        现在 改成 **进度 信号**: 每 完成 一个 去噪 步 就 note_progress() 一次;
+        超过 stall_s 秒 **一个 步 都 没 完成** 才 算 卡死.
+        阈值 也 从 120 秒 提到 300 秒 —— 正常 的 一步 最慢 实测 165 秒,
+        120 秒 会 把 活得好好的 慢 步 也 杀掉.
+
     用法:
-        wd = StallWatchdog("出片", stall_s=90)
+        wd = StallWatchdog("出片", stall_s=300)
         wd.start()
         try:
             ...干活...
@@ -97,26 +107,28 @@ class StallWatchdog:
         self._stop = None
         self._th = None
         self.idle_since = None
+        self._last_progress = time.time()
+        self.progresses = 0
+
+    def note_progress(self, what=""):
+        """有 进展 了 —— 重新 计时."""
+        self._last_progress = time.time()
+        self.progresses += 1
 
     def start(self):
         import threading
         self._stop = threading.Event()
+        self._last_progress = time.time()
 
         def _run():
             while not self._stop.wait(self.interval):
-                busy = gpu_busy_pct()
-                if busy < 0:
-                    continue
-                if busy > 1.0:
-                    self.idle_since = None
-                    continue
-                if self.idle_since is None:
-                    self.idle_since = time.time()
-                    continue
-                idle = time.time() - self.idle_since
+                idle = time.time() - self._last_progress
                 if idle >= self.stall_s:
+                    busy = gpu_busy_pct()
                     print("[watchdog] GPU 已经 %.0f 秒 一点 都 不 动 (%s) —— 驱动 卡 死 了"
                           % (idle, self.tag), flush=True)
+                    print("[watchdog] (GPU 利用率 读数 %s —— 参考, 这 个 值 在 纯 计算 负载 时 不可靠)"
+                          % busy, flush=True)
                     if self.on_stall:
                         try:
                             self.on_stall(idle)
