@@ -14,7 +14,10 @@ def main():
         print("没 配 「第二台机」—— 设 REMOTE_SSH_TARGET (或写 ~/.ours/node.json) 再 跑", flush=True)
         sys.exit(2)
     SSH = ["ssh", "-o", "ConnectTimeout=10", NODE]
-    P = {"shots": "/tmp/mv_zh_shots.txt,/tmp/mv_en_shots.txt", "sec": 5, "steps": 12, "resume": True}
+    P = {"shots": "/tmp/mv_zh_shots.txt,/tmp/mv_en_shots.txt", "sec": 5, "steps": 12, "resume": True,
+         # 条 与 条 之间 冷却 (秒) —— GPU 持续 满载 会 进 低功耗 状态,
+         # 冷却 180 秒 实测 能 把 每步 从 250 秒 拉 回 31 秒 (快 8 倍).
+         "cooldown": 180}
     if len(sys.argv) > 1:
         try:
             P.update(json.loads(sys.argv[1]))
@@ -22,7 +25,8 @@ def main():
             print("参数 解 析 失 败, 用 默 认:", e, flush=True)
     shots = P["shots"] if isinstance(P["shots"], str) else ",".join(P["shots"])
     node_json = json.dumps({"shots": [s.strip() for s in shots.split(",") if s.strip()],
-                           "sec": P["sec"], "steps": P["steps"], "resume": P["resume"]})
+                           "sec": P["sec"], "steps": P["steps"], "resume": P["resume"],
+                           "cooldown": float(P.get("cooldown", 180))})
     # 1. 写 远端 节点 batch_params.json (单 引 号 包 echo, json 里 只 有 双 引 号, 不 冲 突)
     subprocess.run(SSH + ["mkdir -p ~/.ours/mlx_server && echo '" + node_json + "' > ~/.ours/mlx_server/batch_params.json"],
                    capture_output=True, text=True, shell=False)

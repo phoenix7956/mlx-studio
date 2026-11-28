@@ -55,6 +55,16 @@ def main():
         ps=parse_shots(sp)
         groups.append((gname,ps))
     sec=float(P.get("sec",5)); steps=int(P.get("steps",12)); resume=bool(P.get("resume",True))
+    # ⚠ 条 与 条 之间 的 冷却 —— **这条 是 产能 的 关键**, 不 是 内存.
+    # 实测 (249, 249 号 机, 832x480 / 12 步 / 14,863 行):
+    #   连着 出:  第 1 条 538 秒 (32~53 秒/步) -> 第 2 条 2054 秒
+    #             (56 -> 252 -> 123 秒/步, 一路 爬 4 倍).
+    #   空 180 秒: 第 3 条 又 回到 32.2 / 31.4 / 31.5 秒/步 —— 满血 恢复.
+    # 原因: Apple 平台 在 GPU **持续 满载** 时 进入 低功耗 状态 (空载 150 秒
+    # 就 完全 恢复). 这是 平台 行为, 代码 改 不动 —— 只能 用 冷却 换 频率.
+    # 不 冷却: 一条 ~2050 秒 -> 240 条 ≈ 137 小时.
+    # 冷却:   一条 ~540 秒  + 180 秒 -> 240 条 ≈ 48 小时.
+    cooldown=float(P.get("cooldown",180))
     jobs=[]
     for gname,ps in groups:
         for i,p in enumerate(ps):
@@ -69,7 +79,12 @@ def main():
     print(f"全量 {len(jobs)+len(done)} 片, 已完成 {len(done)}, 剩余 {len(jobs)}",flush=True)
     sid=get("/session?kind=video")["session"]; print("sid=",sid,flush=True)
     t0=time.time()
+    if cooldown>0 and len(jobs)>1:
+        print(f"条 与 条 之间 冷却 {cooldown:.0f} 秒 (让 GPU 回到 满频)",flush=True)
     for idx,(lang,prompt,pi) in enumerate(jobs):
+        if idx>0 and cooldown>0:
+            print(f"冷却 {cooldown:.0f} 秒 ...",flush=True)
+            time.sleep(cooldown)
         q=urllib.parse.urlencode({"session":sid,"prompt":prompt,"sec":sec,"steps":steps,"seed":pi%50})
         d=get("/video?"+q, retries=6)
         if "url" in d:
