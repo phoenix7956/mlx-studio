@@ -72,9 +72,25 @@ class MiniMaxH3Pipeline:
         self.text_encoder = text_encoder
         self.video_vae = video_vae
         self.audio_vae = audio_vae
+        # 画布 换算 要 用 的 压缩比 —— **记 在 这 里**: 出片 的 中间 阶段 VAE 可能 被 放掉
+        # (见 engine.py 的 权重 生命周期), 那 时 再 去 问 video_vae 就 拿 不 到 了.
+        try:
+            self._spatial_ratio = int(video_vae.config.spatial_compression_ratio)
+        except Exception:
+            self._spatial_ratio = 16
         self.config = config or PipelineConfig()
         self._cache: ModulationCache | None = None
         self._cache_timesteps: tuple[float, ...] | None = None
+        # —— 权重 生命周期 钩子 (长批次 的 内存 压力 治理) ——
+        # 文字塔 26.7G, 视频 VAE 9.7G —— 两者 加 起来 比 激活 还 大, 而且 只 在 出片 的
+        # 头尾 用 到: 文字塔 只 用来 编码 提示词/首帧 (几 秒), VAE 只 用来 解码 (最后).
+        # 中间 那 几分钟 的 DiT 循环 里, 它们 是 **纯 占用**.
+        # 让 调用方 (engine.py) 在 不用 的 时候 把 它们 放 掉, 机器 就 不会 因为 塞 不 下
+        # 而 让 macOS 压缩 权重 —— 压缩 掉 的 权重 会 让 每 一步 都 慢 5-10 倍.
+        # 回调 都是 可选 的 (None = 不 管), 端口 自己 用 不 关心.
+        self.release_text_encoder = None   # 文字 编码 完 之后 调
+        self.release_vae = None            # 首帧 编码 完 (VAE 最后 一次 用) 之后 调
+        self.restore_vae = None            # 解码 之前 调
 
     @classmethod
     def from_pretrained(
@@ -247,6 +263,9 @@ class MiniMaxH3Pipeline:
         refs = list(ref_images or [])
         # 参考图 排在 前面 —— 提示词 里 的 <Picture 1> 就是 第 一 张 参考图。
         prompt_embeds, text_token_tags = self.text_encoder.encode(prompt, refs + list(images or []))
+        # ⚠ 先 把 结果 落地 (求值) 再 放 文字塔 —— encode 返回 的 是 **惰性** 数组,
+        #   它 还 引用 着 文字塔 的 buffer; 不 求值 就 放 掉 = use-after-free.
+        mx.eval(prompt_embeds)
 
         # 2. Geometry.
         if height is None or width is None:
@@ -255,7 +274,7 @@ class MiniMaxH3Pipeline:
             raise ValueError(f"`height` and `width` must be multiples of 32, got {height}x{width}.")
         num_frames = align_num_frames(int(round(duration_seconds * FPS)))
         num_latent_frames = video_latent_num_frames(num_frames)
-        ratio = self.video_vae.config.spatial_compression_ratio
+        ratio = self._spatial_ratio
         latent_height, latent_width = height // ratio, width // ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
         patch_size = self.dit.config.patch_size
@@ -279,6 +298,25 @@ class MiniMaxH3Pipeline:
         condition_rows = None
         if images:
             condition_rows = self._encode_keyframes(images, height, width)
+            mx.eval(condition_rows)      # 同理: 求值 之后 才 能 放 VAE
+        # ⚠ 文字塔 放 掉 —— 但 **必须 等 首帧 编码 完** 才 放.
+        #
+        # 之前 是 放 在 提示词 编码 之后 (紧 接 着 就是 首帧 的 VAE 编码), 实测 **死等**:
+        #   刚 释放 掉 文字塔 的 27G, 紧接 的 大 分配 就 把 Metal 驱动 卡 在
+        #   IOGPUMetalResource init (sample 抓 到 的 原生 栈:
+        #     mx.eval → condition_variable::wait → gpu::eval → qmm_splitk →
+        #     concatenate_gpu → MetalAllocator::malloc → IOGPUMetalResource init)
+        #   —— 驱动 拿 不 到 新 显存, 就 一直 卡 着. 首帧 编码 走 的 是 视频 VAE,
+        #   不 依赖 文字塔, 所以 挪 到 这里 既 安全 又 能 让 DiT 循环 期间
+        #   **只 留 DiT (23.5G)**, 显存 峰值 从 63G 掉 到 36G.
+        if self.release_text_encoder is not None:
+            self.release_text_encoder()
+        # ⚠ VAE 可能 被 放掉 (DiT 循环 期间 省 9.7G 显存) —— 后面 step 4 还要 用
+        #   它的 通道 数, 所以 **先 把 标量 取 出来**, 放 掉 后 就 问 不 到 了.
+        video_latent_channels = self.video_vae.config.latent_channels
+        audio_latent_channels = self.audio_vae.config.latent_channels
+        if self.release_vae is not None:
+            self.release_vae()
 
         # 4. Initial noise. Draw order matches the reference — the conditioning noise comes off the
         #    request generator first, then video, then audio — so a seed reproduces the same run.
@@ -291,11 +329,11 @@ class MiniMaxH3Pipeline:
             )
 
         latents = mx.random.normal(
-            (1, self.video_vae.config.latent_channels, num_latent_frames, latent_height, latent_width)
+            (1, video_latent_channels, num_latent_frames, latent_height, latent_width)
         ).astype(mx.float32)
         video_rows = patchify_video_latents(latents, patch_size)
         audio_rows = mx.random.normal(
-            (num_audio_latents * AUDIO_CHANNELS, self.audio_vae.config.latent_channels)
+            (num_audio_latents * AUDIO_CHANNELS, audio_latent_channels)
         ).astype(mx.float32)
         if condition_rows is not None:
             video_rows = mx.concatenate([condition_rows, video_rows])
@@ -354,6 +392,8 @@ class MiniMaxH3Pipeline:
                       f"{step_times[-1]:.1f}s  eta {eta / 60:.1f} min", flush=True)
 
         # 7. Decode both modalities.
+        if self.restore_vae is not None:
+            self.restore_vae()
         video = self._decode_video(video_rows[n_cond_v:], num_latent_frames, latent_height, latent_width)
         audio = self._decode_audio(audio_rows[n_cond_a:], num_audio_latents)
         total = time.perf_counter() - run_started

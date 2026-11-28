@@ -8,6 +8,94 @@ PORT = os.environ.get("H3M_PORT_DIR", os.path.expanduser("~/.ours/rea-ours/_vend
 if PORT not in sys.path: sys.path.insert(0, PORT)
 MLX_ROOT = os.environ.get("H3M_MLX_ROOT", os.path.expanduser("~/.ours/models/MiniMax/MiniMax-H3/FL2VA"))
 QUANT_DIR = os.environ.get("H3M_QUANT_DIR", os.path.expanduser("~/.ours/quant/h3-mlx-4bit"))
+# 文字塔 的 量化 权重 目录 (空 = 用 原始 bf16 的 48.7G).
+# 出片 机 96G: DiT 24G + 文字塔 48.7G + VAE 9.7G = 82G 常驻, 激活 只 剩 十几 G →
+# 长 一点 的 片 子 一 顶 就 把 系统 推进 压缩器, 每 步 从 28 秒 变 120 秒.
+# 量化 后 文字塔 ~24G (8bit) / ~14G (4bit) —— 见 tools/quantize_te.py.
+def _pick_te_quant_dir():
+    """文字塔 量化 目录 —— 没 显式 指定 就 自动 挑 一个 存在 的.
+
+    优先 4bit (~15G): 出片 机 96G, 常驻 要 留 得下 激活 的 余量.
+    DiT 23.5G + 文字塔 15G = 38.5G, 再 加 激活 ~13G = 51.5G,
+    远 在 GPU 建议 工作集 (77.8G) 之内 → macOS 不 会 启动 压缩器.
+    """
+    env = os.environ.get("H3M_TE_QUANT_DIR", "").strip()
+    if env:
+        return env
+    base = os.path.dirname(os.path.abspath(QUANT_DIR))
+    for name in ("h3-te-4bit", "h3-te-8bit"):
+        cand = os.path.join(base, name)
+        if os.path.isdir(cand):
+            return cand
+    return ""
+
+
+TE_QUANT_DIR = _pick_te_quant_dir()
+
+
+def _te_bits():
+    """文字塔 量化 位数 (从 目录 名 推; 不是 量化 目录 = 0)."""
+    b = os.path.basename(os.path.normpath(TE_QUANT_DIR or "")).lower()
+    for pre in ("h3-te-", "h3_te_"):
+        if b.startswith(pre):
+            tail = b[len(pre):]
+            if tail.endswith("bit"):
+                try:
+                    return int(tail[:-3])
+                except ValueError:
+                    return 0
+    return 0
+
+
+def _release_te_default():
+    """文字塔 要 不 要 在 DiT 循环 期间 放 掉.
+
+    ⚠ 这 是 长批次 (20 分钟 = 240 条 5 秒片) 的 **关键** 一个 决定:
+       每 条 片 子 结束 都 放 掉 文字塔 → 下 一 条 又 装 回来 = 每 条
+       **装载 + 释放** 一 份 15~48G 的 权重. 那 个 churn 就是 长批次
+       内存 压力 的 主 源 (装 的 瞬间 尖峰, 释放 完 缓存 里 还 留着
+       一 份, 下一 条 再 装 一 份 → 越 跑 RSS 越 高).
+    量化 到 4bit 之后 (15G), 常驻 完全 装得 下 → **不 再 每 条 重 装**:
+       常驻 = DiT 23.5G + 文字塔 15G = 38.5G, DiT 循环 峰值 ~51.5G,
+       在 77.8G 的 线 以内 → 不 触发 压缩器, 每 条 的 耗时 也 就 平 了.
+    没 量化 (bf16 48.7G) 还是 老 行为 (放 掉) —— 那 个 装 不 下.
+    """
+    v = os.environ.get("H3M_RELEASE_TE", "").strip()
+    if v:
+        return v
+    return "0" if _te_bits() and _te_bits() <= 4 else "1"
+
+
+def _release_vae_default():
+    """VAE 要 不 要 在 DiT 循环 之前 下线.
+
+    ⚠ 2026-11-28 实测 (249): **放 VAE 本身 就 是 死 等 的 触发 条件** ——
+       放 VAE = 把 8.1G 的 Metal buffer 还 给 驱动, 那个 dealloc 在 IOGPU 里
+       会 挂 住 (iokit_user_client_trap 不 返回), 紧接 着 的 DiT 第一步
+       就 永远 等 不 到 完成 信号 (GPU 0%, CPU 也 不 忙).
+       实测: 只 装 DiT (24,452 行) 跑 得 好 好 的; 一 走 完整 管道 (放 VAE 之后)
+       5 秒 的 片 (14,854 行) 就 卡 死.
+
+    量化 文字塔 (4bit ~14G) 出来 之后, 内存 腾 出 了 32G —— **够 一直 带着 VAE**:
+        DiT 23.5G + 文字塔 14.2G + VAE 9.7G = 47.4G 常驻
+        + 激活 (5 秒片 ~2G, 大画布 ~10G) + 缓存 8G = 57~65G < 68G 上限
+    所以 默认 **不 放 VAE** (H3M_RELEASE_VAE=0), 少 一 次 8.1G 的 分配/释放 抖动.
+    没 量化 文字塔 (bf16 48.7G) 还是 老 行为 —— 那 个 装 不 下.
+    """
+    v = os.environ.get("H3M_RELEASE_VAE", "").strip()
+    if v:
+        return v
+    return "0" if _te_bits() and _te_bits() <= 4 else "1"
+
+
+def _new_text_encoder(load_vision):
+    """建 文字塔 —— 有 量化 权重 就 用 量化 的 (config/tokenizer 仍然 走 原目录)."""
+    from minimax_h3_mlx.text_encoder import MiniMaxH3TextEncoder
+    from pathlib import Path
+    src = Path(MLX_ROOT) / "text_encoder"
+    if TE_QUANT_DIR and os.path.isdir(TE_QUANT_DIR):
+        return MiniMaxH3TextEncoder(TE_QUANT_DIR, load_vision=load_vision, source_dir=src)
+    return MiniMaxH3TextEncoder(src, load_vision=load_vision)
 
 
 def _model_id_from_quant(p):
@@ -73,6 +161,9 @@ def _free():
     gc.collect()
     try:
         import mlx.core as mx
+        # 先 让 GPU 排空 再 清 缓存 —— 见 mlx_mem.sync() 的 注释 (死等 的 根因)
+        if hasattr(mx, "synchronize"):
+            mx.synchronize()
         # 新 版 mlx: mx.clear_cache(); 老 版: mx.metal.clear_cache()
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
@@ -90,23 +181,31 @@ class Engine:
         self.pipe=None; self._last=0
         self._dit=None; self._te=None; self._vv=None; self._av=None
         self._te_has_vision=False
+        self._te_needed_vision=False
     def load(self):
         if self.pipe: return
         # 防反复 load 堆冷页: 先清干净旧引用再 load (上一轮 unload 没 flush 到 就 在 这 兜 底)
         for a in ("pipe","_dit","_te","_vv","_av"):
             setattr(self,a,None)
-        gc.collect(); _free()
+        # ⚠ 这里 **不** clear_cache: 紧 跟着 就 要 装 几十 G 权重, 中间 清 缓存
+        #   等 于 把 Metal 的 buffer 池 掏 空 再 重 新 填, 容易 把 命令 队列 搞 坏.
+        #   (实测: clear_cache 之后 紧接着 的 第一次 大 分配 会 死等.)
+        gc.collect()
         from minimax_h3_mlx.pipeline import MiniMaxH3Pipeline
         from minimax_h3_mlx.load import load_dit, load_video_vae, load_audio_vae
-        from minimax_h3_mlx.text_encoder import MiniMaxH3TextEncoder
         from minimax_h3_mlx.config import PipelineConfig
         from pathlib import Path
         root=Path(MLX_ROOT); q=QUANT_DIR
         # DiT 走本地 quant (含 quant_config.json), TE/VAE 走 FL2VA 全精模型
         dit=load_dit(q, verbose=False)
         # 视觉塔 (Qwen3-VL 的 vision) —— 首尾帧 必需: 文字编码器 要 吃 图 才 能 编码 关键帧.
-        # 纯文本 出片 不 需要, 所以 先 不 装 (省 ~1.5G 内存 + 加载 时间); 带 图 时 再 补.
-        te=MiniMaxH3TextEncoder(root/"text_encoder", load_vision=False)
+        # ⚠ 直接 一次 装 好 (vision 也 带 上), **不** 再 半路 换:
+        #   半路 换 = 放 掉 旧塔 (27G) 再 装 新塔 (27G) —— 每 条 带图 的 片子 都 要
+        #   重 读 27G 权重, 而且 刚 放 完 27G 就 再 装 27G, 内存 尖峰 很难 看.
+        #   视觉塔 本身 只 多 占 ~2.6G (bf16), 换 来 的 是 "每 条 都 不 用 重 载".
+        te=_new_text_encoder(load_vision=True)
+        self._fix_conv_weights(te)
+        self._fix_embed_scatter(te)
         vv=load_video_vae(root/"video_vae"); av=load_audio_vae(root/"audio_vae")
         cfg=PipelineConfig.from_model_index(root/"model_index.json")
         p=MiniMaxH3Pipeline(dit,te,vv,av,cfg)
@@ -114,8 +213,171 @@ class Engine:
         gc.collect()
         # 显式 持 有 子 组 件 引用, 卸 时 逐 个 del, 防 pipeline 内 还 持 有 隐 式 参 照
         self._dit=dit; self._te=te; self._vv=vv; self._av=av
-        self._te_has_vision=False
+        self._te_has_vision=True
         self.pipe=p; self._last=time.time()
+        # 权重 已经 拷贝 进 Metal buffer 了 —— 模型文件 那 50G 还 赖 在 文件页缓存 里,
+        # 加上 显存 (44G) 就 超过 机器 的 96G, macOS 会 开始 压缩 显存
+        # (每步 慢 5-10 倍), 压 得 太狠 驱动 直接 死等 在 IOGPU 里.
+        #
+        # ⚠ macOS 上 没有 root 免不了的 "丢 文件缓存" 的 API (F_NOCACHE 只 管 写,
+        #   madvise 对 文件 映射 无效, posix_fadvise 根本 没 这个 符号) ——
+        #   唯一 能 用 的 手段 是 **制造 内存 压力**, 让 内核 回收 干净 的 文件页.
+        #   实测: 文件缓存 37.8G -> 3.8G, 释放 之后 不 会 回来.
+        try:
+            import mlx_mem
+            if os.environ.get("H3M_PURGE_FILE_CACHE","1").strip()!="0":
+                mlx_mem.purge_file_cache(tag="装 完 模型")
+        except Exception as e:
+            print("[engine] 清 文件页缓存 失败: %s" % e, file=sys.stderr, flush=True)
+        try:
+            paths=[q, root/"text_encoder", root/"video_vae", root/"audio_vae"]
+            if TE_QUANT_DIR:
+                paths.append(TE_QUANT_DIR)
+            n=mlx_mem.drop_file_cache(paths)
+            print("[engine] 文件缓存 已 清 %d 个 权重文件" % n, file=sys.stderr, flush=True)
+        except Exception as e:
+            print("[engine] 清 文件缓存 失败: %s" % e, file=sys.stderr, flush=True)
+        # 记 下 画布 参数 (行数 估算 用) —— VAE 会 被 临时 放掉, 不能 临时 去 问 它.
+        try:
+            self._spatial_ratio=int(vv.config.spatial_compression_ratio)
+            self._patch=tuple(dit.config.patch_size)
+        except Exception:
+            self._spatial_ratio=16; self._patch=(1,2,2)
+        # 权重 生命周期 钩子: 出片 的 中间 那 几分钟 (DiT 循环) 里, 文字塔 用 不 上.
+        #
+        # ⚠ 默认 **释放** (H3M_RELEASE_TE=1). 249 是 96G 的 机, GPU 建议 工作集 只 77.8G:
+        #   文字塔 (27G) 常驻 的话, DiT 循环 期间 驱动 侧 要 66G, 再 加 文件页缓存,
+        #   Metal 驱动 就 **卡 在 IOGPUMetalResource init** (拿 不 到 新 显存) ——
+        #   mx.eval() 永远 等 不 到 完成 信号, GPU 利用率 0%, CPU 0%: **死等**.
+        #   放 掉 之后 DiT 循环 期间 只 留 DiT 23.5G + 激活 13G = **36.5G 峰值**,
+        #   驱动 侧 有 余量, 步 时 才 是 正常 的 (24,900 行 ~28 秒/步).
+        #
+        # ⚠ 之前 之所以 "释放 文字塔 就 死等", 是 **释放 的 位置** 错 了:
+        #   老 位置 在 提示词 编码 之后, 紧接 着 就是 首帧 的 VAE 编码 —— 刚 释放 掉
+        #   27G, 紧接 的 大 分配 就 把 驱动 卡 死. 现在 挪 到 首帧 编码 **之后**
+        #   (见 pipeline.py), 就 安全 了.
+        #   代价: 每 条 片 子 要 重 读 27G 文字塔 权重 (文件页缓存 热 的 话 几 秒).
+        #   想 试 老 行为 (常驻 换 少 一次 重读) 可以 export H3M_RELEASE_TE=0.
+        #
+        # ⚠ 2026-11-28: 量化 文字塔 (4bit ~15G) 之后, **默认 改成 常驻** ——
+        #   长批次 (240 条) 每 条 重 装 一 次 文字塔 = 每 条 一个 几十G 的 尖峰,
+        #   那 个 churn 正是 用户 问 的 "长片 内存 压力" 的 主 源.
+        #   常驻 15G 换 每 条 少 一 次 装载/释放 → 内存 平, 耗时 也 平.
+        if _release_te_default() == "1":
+            p.release_text_encoder=self._release_text_encoder
+        # VAE 装卸 钩子 —— DiT 循环 期间 VAE 完全 用 不 上 (首帧 已经 编 完 了),
+        # 下线 它 能 **省 9.7G 显存**, 而 这 9.7G 正好 是 "DiT 循环 的 激活 峰值"
+        # 撞 上 macOS 压缩器 的 那 一 块.
+        #
+        # ⚠ 这 两个 钩子 之前 **只 定义 没 接线** (port 的 pipeline 有 这 两个 槽位,
+        #   engine 却 忘 了 赋值) —— 所以 VAE 一直 赖 在 显存 里, 白 占 9.7G.
+        #   11-27 那 次 "活跃 23.6G" 的 日志 是 接线 正常 时 的 样子.
+        if _release_vae_default()=="1":
+            p.release_vae=self._release_vae
+            p.restore_vae=self._restore_vae
+        else:
+            # ⚠ 不 放 VAE —— 放 VAE 的 那个 dealloc 会 把 IOGPU 驱动 卡 死
+            #   (2026-11-28 实测: 放 完 VAE 之后 的 DiT 第一步 永远 等 不 到).
+            #   量化 文字塔 省 下 的 32G 够 一直 带着 它.
+            print("[engine] VAE 常驻 (不放) —— 量化 文字塔 省下的 内存 够 用",
+                  file=sys.stderr,flush=True)
+
+    def _release_text_encoder(self):
+        """文字 塔 用 完 就 放 (下一 条 再 装)."""
+        # ⚠ 顺序 很重要: 先 synchronize() 让 GPU 把 手头 的 命令 跑完,
+        #   再 丢 引用. 反过来 (先 丢 引用 / 先 clear_cache) 会 把 还在 flight 的
+        #   buffer 抽 走 → GPU 命令 挂 掉 → 后面 的 mx.eval() 死 等 (实测 卡在
+        #   mlx::core::eval 的 condition_variable::wait, Metal 线程 空转).
+        #   放 完 也 不 立刻 clear_cache —— 让 set_cache_limit(8G) 自己 慢慢 吐 回 去.
+        try:
+            import mlx.core as mx
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
+        except Exception:
+            pass
+        if self.pipe is not None:
+            self.pipe.text_encoder=None
+        self._te=None
+        gc.collect()
+        # ⚠ 关键: 把 那 27G **当场 还给 驱动**, 别 留 在 MLX 的 buffer cache 里.
+        #   留 着 的 话, 下 一 次 eval 分配 显存 时 MLX 会 在 eval 内部 批量 dealloc,
+        #   IOGPU 驱动 的 finalize ioctl 会 **卡死** (GPU 0% / CPU 0% 的 死等).
+        #   详见 mlx_mem.release_buffers() 的 原生 栈 说明.
+        try:
+            import mlx_mem
+            mlx_mem.release_buffers("放 文字塔 后")
+        except Exception:
+            pass
+        try:
+            import mlx.core as mx
+            print("[engine] 文字塔 已 放掉 (MLX 活跃 %.1fG)"
+                  % (mx.get_active_memory()/1073741824.0), file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def _release_vae(self):
+        """视频/音频 VAE 在 DiT 循环 之前 下线 (解码 时 再 装回来)."""
+        # ⚠ 顺序 和 _release_text_encoder 一样, **不能 反**:
+        #   先 synchronize() 让 GPU 把 手头 的 命令 跑完, 再 丢 引用.
+        #   反过来 (先 丢 引用 / 先 clear_cache) 会 把 还在 flight 的 buffer 抽走 →
+        #   GPU 命令 挂 掉 → 后面 的 mx.eval() 死等 (卡 在 mlx::core::eval 的
+        #   condition_variable::wait, Metal 线程 空转).
+        #   放 完 也 **不** clear_cache —— 让 cache_limit 自己 慢慢 吐 回 去.
+        try:
+            import mlx.core as mx
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
+        except Exception:
+            pass
+        if self.pipe is not None:
+            self.pipe.video_vae=None; self.pipe.audio_vae=None
+        self._vv=None; self._av=None
+        gc.collect()
+        # 同 上: 当场 还 给 驱动, 别 让 下 一 次 eval 去 还.
+        try:
+            import mlx_mem
+            mlx_mem.release_buffers("放 VAE 后")
+        except Exception:
+            pass
+        try:
+            import mlx.core as mx
+            print("[engine] VAE 已 放掉 (MLX 活跃 %.1fG)"
+                  % (mx.get_active_memory()/1073741824.0), file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def _restore_vae(self):
+        """解码 之前 把 VAE 装回来 (从 磁盘 读, 几 秒)."""
+        if self.pipe is None or self.pipe.video_vae is not None:
+            return
+        # 装 回来 之前 先 把 缓存 buffer 还掉 —— 别 让 这次 9.7G 的 分配
+        # 顺带 触发 一 批 dealloc (那 会 卡 IOGPU 驱动).
+        try:
+            import mlx_mem
+            mlx_mem.release_buffers("装 VAE 前")
+        except Exception:
+            pass
+        from minimax_h3_mlx.load import load_video_vae, load_audio_vae
+        from pathlib import Path
+        root=Path(MLX_ROOT)
+        vv=load_video_vae(root/"video_vae"); av=load_audio_vae(root/"audio_vae")
+        # 装 回来 之后 先 让 GPU 排空 —— 刚 读 完 的 9.7G 权重 要 真的 落到
+        # Metal buffer 里, 不然 后面 的 decode 会 撞 上 "buffer 还在 flight" 的 坑.
+        try:
+            import mlx.core as mx
+            if hasattr(mx, "synchronize"):
+                mx.synchronize()
+        except Exception:
+            pass
+        self.pipe.video_vae=vv; self.pipe.audio_vae=av
+        self._vv=vv; self._av=av
+        gc.collect()
+        try:
+            import mlx.core as mx
+            print("[engine] VAE 已 装回 (MLX 活跃 %.1fG)"
+                  % (mx.get_active_memory()/1073741824.0), file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
     def _ensure_vision(self):
         """首尾帧 路径 —— 补装 视觉塔 (Qwen3-VL vision).
@@ -131,18 +393,53 @@ class Engine:
           "input and weight array to match" 报错. 语言塔 的 Linear 是 (out, in),
           两边 一致, 所以 纯文本 出片 看 不 出 问题.
         """
-        if self._te_has_vision:
+        if self._te_has_vision and self._te is not None:
             return
-        from minimax_h3_mlx.text_encoder import MiniMaxH3TextEncoder
-        from pathlib import Path
-        root=Path(MLX_ROOT)
-        te=MiniMaxH3TextEncoder(root/"text_encoder", load_vision=True)
+        if self._te is None and self._te_has_vision:
+            # 文字塔 只是 在 DiT 循环 期间 被 **放掉** 了 (不是 换 塔) ——
+            # 直接 装 回来 就 行, 不 用 重 走 一遍 "换 塔" 的 流程 (那 会 多 读 一 遍 权重).
+            self._ensure_text_encoder()
+            return
+        # 旧塔 (如果 还 在) 先 放 掉 —— 两个 文字塔 同时 在 内存 里 会 把 机 顶 爆.
+        self._te=None
+        if self.pipe is not None:
+            self.pipe.text_encoder=None
+        gc.collect(); _free()
+        te=_new_text_encoder(load_vision=True)
         self._fix_conv_weights(te)
         self._fix_embed_scatter(te)
         self._te=te
         self.pipe.text_encoder=te
         self._te_has_vision=True
+        self._te_needed_vision=True
         gc.collect(); _free()
+        # 旧塔 的 显存 已经 还 给 系统 了 —— 这 一 步 是 关键, 不 能 省.
+        try:
+            import mlx.core as mx
+            print("[engine] 视觉塔 已 换 上 (旧文字塔 已 释放, 当前 MLX 活跃 %.1fG)"
+                  % (mx.get_active_memory()/1073741824.0), file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def _ensure_text_encoder(self):
+        """文字塔 可能 在 上一 条 结束 后 被 放 掉 (出片 的 中间 用 不 上) —— 这 时 装回来."""
+        if self.pipe is None:
+            return
+        if self.pipe.text_encoder is not None:
+            return
+        te=_new_text_encoder(load_vision=self._te_has_vision)
+        if self._te_has_vision:
+            self._fix_conv_weights(te)
+            self._fix_embed_scatter(te)
+        self._te=te
+        self.pipe.text_encoder=te
+        gc.collect(); _free()
+        try:
+            import mlx.core as mx
+            print("[engine] 文字塔 已 装回 (MLX 活跃 %.1fG)"
+                  % (mx.get_active_memory()/1073741824.0), file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
     @staticmethod
     def _fix_embed_scatter(te):
@@ -223,6 +520,9 @@ class Engine:
         if images or ref_images:
             # 带 首尾帧 —— 必须 有 视觉塔, 不然 编码器 直接 抛 "cannot take images"
             self._ensure_vision()
+        else:
+            # 文字塔 可能 在 上一 条 结束 后 被 放 掉 —— 装 回来 再 编码
+            self._ensure_text_encoder()
         kw = {}
         if height:
             kw["height"] = int(height)

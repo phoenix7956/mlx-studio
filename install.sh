@@ -506,6 +506,11 @@ ENVF="$RUNTIME/env.sh"
   echo "export H3M_KREA_DIR_W=\"$KREA_W\""
   echo "export H3M_MLX_ROOT=\"$H3_ROOT\""
   echo "export H3M_QUANT_DIR=\"$OURS/quant/h3-mlx-4bit\""
+  # 文字塔 量化 权重 (8bit ≈ 24G, 代替 bf16 的 48.7G).
+  # 出片 机 96G: DiT 24G + 文字塔 48.7G + VAE 9.7G = 82G 常驻, 激活 只 剩 十几 G →
+  # 长批次 会 把 macOS 推进 压缩器 (每 步 从 28 秒 变 120 秒, 且 回 不 来).
+  # 量化 工具: tools/quantize_te.py (装 完 跑 一次 就 有).
+  [ -d "$OURS/quant/h3-te-8bit" ] && echo "export H3M_TE_QUANT_DIR=\"$OURS/quant/h3-te-8bit\""
   # 真 ffmpeg: 本机 有 Homebrew (/opt/homebrew/bin), 没 brew 的 机器 没有 —— 它 的 在
   # ~/.ours/bin (install 放 的). 两个 都 加进 PATH, 免得 抽帧/预览 静默 失败.
   echo "export PATH=\"/opt/homebrew/bin:$OURS/bin:/usr/local/bin:\$PATH\""

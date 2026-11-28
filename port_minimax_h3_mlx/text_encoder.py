@@ -26,6 +26,8 @@ import json
 from pathlib import Path
 
 import mlx.core as mx
+
+from . import mlx_io
 import numpy as np
 
 from .config import TAG_TEXT, TAG_VIDEO
@@ -42,13 +44,16 @@ class MiniMaxH3TextEncoder:
         dtype: mx.Dtype = mx.bfloat16,
         load_vision: bool = True,
         verbose: bool = False,
+        source_dir: str | Path | None = None,
     ):
         from mlx_vlm.models.qwen3_vl.config import ModelConfig, TextConfig, VisionConfig
         from mlx_vlm.models.qwen3_vl.language import Qwen3VLModel
         from mlx_vlm.models.qwen3_vl.vision import VisionModel
 
         model_dir = Path(model_dir)
-        with open(model_dir / "config.json") as fh:
+        # source_dir: config / tokenizer / processor 住在 哪 (量化 版 权重 目录 里 没有 这些).
+        source_dir = Path(source_dir) if source_dir else model_dir
+        with open(source_dir / "config.json") as fh:
             raw = json.load(fh)
 
         full_layers = raw["text_config"]["num_hidden_layers"]
@@ -63,6 +68,8 @@ class MiniMaxH3TextEncoder:
         self.num_layers = num_layers
         self.full_layers = full_layers
         self.dtype = dtype
+        self.quantized = False
+        self.quant_bits = 0
 
         text_raw = dict(raw["text_config"])
         text_raw["num_hidden_layers"] = num_layers  # build only what we evaluate
@@ -82,6 +89,7 @@ class MiniMaxH3TextEncoder:
         self.language = Qwen3VLModel(self.text_config)
         self.vision = VisionModel(self.vision_config) if load_vision else None
         self._load_weights(model_dir, dtype, verbose)
+        self._fix_vision_conv_layout()
 
         self.image_token_id = raw["image_token_id"]
         self.vision_start_token_id = raw["vision_start_token_id"]
@@ -90,7 +98,8 @@ class MiniMaxH3TextEncoder:
 
         self._tokenizer = None
         self._processor = None
-        self._model_dir = model_dir
+        self._model_dir = source_dir
+        self._weight_dir = model_dir
 
     # -- loading ---------------------------------------------------------------------------
 
@@ -116,6 +125,13 @@ class MiniMaxH3TextEncoder:
     def _load_weights(self, model_dir: Path, dtype: mx.Dtype, verbose: bool) -> None:
         from mlx.utils import tree_flatten, tree_unflatten
 
+        # 量化 版 文字塔: 目录 里 有 quant_config.json —— 先 把 模块树 换成 量化 结构,
+        # 再 直接 读 打包 好 的 权重 (packed uint32 + scales + biases, 不 能 再 astype).
+        quant_recipe = model_dir / "quant_config.json"
+        if quant_recipe.exists():
+            self._load_quantized_weights(model_dir, quant_recipe, verbose)
+            return
+
         shards = sorted(glob.glob(str(model_dir / "*.safetensors")))
         if not shards:
             raise FileNotFoundError(f"No safetensors in {model_dir}.")
@@ -127,7 +143,7 @@ class MiniMaxH3TextEncoder:
         }
         skipped = 0
         for shard in shards:
-            for key, tensor in mx.load(shard).items():
+            for key, tensor in mlx_io.load_safetensors(shard).items():
                 target = self._wanted(key)
                 if target is None:
                     skipped += 1
@@ -153,6 +169,90 @@ class MiniMaxH3TextEncoder:
         if self.vision is not None:
             mx.eval(self.vision.parameters())
         self.skipped_tensors = skipped
+
+    def _load_quantized_weights(self, model_dir: Path, recipe_path: Path, verbose: bool) -> None:
+        """加载 量化 版 的 文字塔 权重.
+
+        量化 目录 里 的 权重 是 **打包** 的 (uint32 位串 + scales + biases) —— astype 会 把 它们
+        毁 掉, 所以 走 另一 条 路: 按 记录 的 配方 先 把 模块树 变成 QuantizedLinear,
+        再 按 原来 的 键 名 ("model.language_model.*" / "model.visual.*") 装 回去.
+        """
+        from mlx.utils import tree_flatten, tree_unflatten
+        from .quantize import apply_te_quantization_structure
+
+        with open(recipe_path) as fh:
+            recipe = json.load(fh)
+        bits = int(recipe.get("bits", 8))
+        group_size = int(recipe.get("group_size", 64))
+        # 视觉塔 默认 **不 量化** —— 它 的 误差 会 通过 deepstack 放大 (实测 80%+),
+        # 而 它 只有 1.2G, 量化 省 不 了 什么.
+        vision_bits = recipe.get("quantize_vision_bits") or None
+        apply_te_quantization_structure(self.language, self.vision, bits=bits,
+                                        group_size=group_size, vision_bits=vision_bits)
+
+        shards = sorted(glob.glob(str(model_dir / "*.safetensors")))
+        if not shards:
+            raise FileNotFoundError(f"No safetensors in {model_dir}.")
+        buckets: dict[str, dict[str, mx.array]] = {"language": {}, "vision": {}}
+        expected = {
+            "language": {k for k, _ in tree_flatten(self.language.parameters())},
+            "vision": set() if self.vision is None else {k for k, _ in tree_flatten(self.vision.parameters())},
+        }
+        skipped = 0
+        for shard in shards:
+            for key, tensor in mlx_io.load_safetensors(shard).items():
+                target = self._wanted(key)
+                if target is None:
+                    skipped += 1
+                    continue
+                bucket, path = target
+                if path not in expected[bucket]:
+                    skipped += 1
+                    continue
+                buckets[bucket][path] = tensor
+            if verbose:
+                print(f"  {Path(shard).name}: {sum(len(b) for b in buckets.values())} tensors")
+        for bucket, module in (("language", self.language), ("vision", self.vision)):
+            if module is None:
+                continue
+            missing = sorted(expected[bucket] - buckets[bucket].keys())
+            if missing:
+                raise KeyError(
+                    f"{bucket} encoder missing {len(missing)} tensors, e.g. {missing[:4]}."
+                )
+            module.update(tree_unflatten(list(buckets[bucket].items())))
+        mx.eval(self.language.parameters())
+        if self.vision is not None:
+            mx.eval(self.vision.parameters())
+        self.skipped_tensors = skipped
+        self.quantized = True
+        self.quant_bits = bits
+
+    def _fix_vision_conv_layout(self) -> None:
+        """把 视觉塔 Conv3d 权重 从 torch 布局 转 成 MLX 布局.
+
+        checkpoint: (O, C_in, kD, kH, kW)  →  MLX: (O, kD, kH, kW, C_in)
+
+        port 原样 搬 权重 没 转 —— 于是 一 碰到 首尾帧 就 报
+        "input and weight array to match". 以前 是 在 上层 引擎 补 一 刀,
+        现在 放 到 端口 里, 谁 用 都 修 好.
+        """
+        if self.vision is None:
+            return
+        try:
+            pe = getattr(self.vision, "patch_embed", None)
+            proj = getattr(pe, "proj", None) if pe else None
+            if proj is None:
+                return
+            w = proj.weight
+            if w is not None and w.ndim == 5 and w.shape[1] == 3:
+                new = mx.transpose(w, (0, 2, 3, 4, 1))
+                proj.weight = new
+                mx.eval(new)
+                print(f"[text_encoder] 视觉塔 Conv3d 权重 已转成 MLX 布局 "
+                      f"{w.shape} -> {new.shape}", flush=True)
+        except Exception as e:
+            print(f"[text_encoder] 视觉塔 权重 布局 修正 失败: {e}", flush=True)
 
     # -- tokenizer / processor -------------------------------------------------------------
 
@@ -266,7 +366,16 @@ class MiniMaxH3TextEncoder:
             )
             inputs_embeds = self.language.embed_tokens(input_ids)
             image_mask = input_ids == self.image_token_id
-            inputs_embeds = mx.where(image_mask[..., None], hidden.astype(inputs_embeds.dtype)[None], inputs_embeds)
+            # 视觉特征 按 位置 回填 —— 不能 用 mx.where:
+            # image_mask 是 (1, seq_len) → (1, seq_len, 1), 而 hidden 是 (n_img_token, hidden)
+            # → (1, n_img_token, hidden). 文本 token 数 跟 图 token 数 不 等, 广播 不 了
+            # ("Shapes (1,1028,1) and (1,1008,5120) cannot be broadcast").
+            # mlx_vlm 自己 是 按 位置 填 (masked_scatter), 这里 照 抄.
+            seq, hid = inputs_embeds.shape[1], inputs_embeds.shape[2]
+            emb2d = inputs_embeds.reshape(seq, hid)
+            rows = mx.array(np.where(np.asarray(image_mask).reshape(-1))[0], mx.uint32)
+            emb2d[rows] = hidden.astype(inputs_embeds.dtype)
+            inputs_embeds = emb2d.reshape(inputs_embeds.shape)
             visual_pos_masks = image_mask
 
         # Qwen3-VL's 3D M-RoPE index, derived from the vision-start/pad token ids.

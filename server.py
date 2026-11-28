@@ -4,11 +4,13 @@
 内 存 守 门: 可 用 <15G 拒 绝 起 视 频. 出 片 排 他 (一 次 一 片, 串 行).
 /v1/* = 壳 兼 容 层 (MLX-Serve Studio 壳 直 接 调 这 组 端 点), 打 我 们 自 己 的 内 核."""
 import os, sys, time, json, threading, argparse, subprocess, queue, re
+import traceback
 import hashlib, base64
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 import api_full
 import outputs
+import mlx_mem
 try:
     import mlx.core as mx
 except Exception:
@@ -65,6 +67,14 @@ COMPRESSOR_LIMIT_GIB = float(os.environ.get("MLX_COMPRESSOR_LIMIT_GIB", "24"))  
 VIDEO_RUN_MIN_GIB    = float(os.environ.get("MLX_VIDEO_RUN_MIN_GIB", "8"))     # 跑 一 片 时 系统 至少 还要 有 的 可用 内存
 VIDEO_COOLDOWN_S     = float(os.environ.get("MLX_VIDEO_COOLDOWN_S", "30"))      # 两 片 之间 的 冷却 (秒)
 VIDEO_MEM_WAIT_MAX   = float(os.environ.get("MLX_VIDEO_MEM_WAIT_MAX", "600"))  # 内存 不够 时 最 多 等 多久 (秒)
+# 单片 打包 行数 上限 —— 内存 峰值 ∝ 行数 (激活 是 行数 × 隐层 宽).
+# 超 了 就 自动 拆 成 几个 窗口 串 起来 (chain), 每 个 窗口 峰值 有界.
+# 实测 (249, 96G): 2.5 万行 → 28 秒/步 (稳); 6.5 万行 → 422→802 秒/步 (把 系统 推进 压缩器,
+# 而且 回 不 来 —— 后面 每 一 条 都 慢). 4.8 万行 是 留 足 余量 的 折中.
+VIDEO_MAX_ROWS       = float(os.environ.get("MLX_VIDEO_MAX_ROWS", "48000"))
+# 一 条 请求 最多 拆 成 几个 窗口 (chain). 窗口 是 **串行** 的, 每 个 窗口 内存 峰值 有界,
+# 帧 边 出 边 落盘 → 长片 (20 分钟 = 180 个 窗口) 的 内存 峰值 == 一 条 5 秒片.
+VIDEO_MAX_WINDOWS   = int(os.environ.get("MLX_VIDEO_MAX_WINDOWS", "240"))
 
 # 路由 -> 会 用 到 的 引擎. 请求 进行 中 的 引擎 不能 被 置闲 卸载 (否则 会 跑到 一半 被 卸).
 PATH_KINDS = {
@@ -86,6 +96,25 @@ PATH_KINDS = {
 
 class MemGuardError(RuntimeError):
     """内存 不够 / 引擎 冲突, 拒绝 加载 (防 内存 崩, 别 让 机器 被 拖死)."""
+
+
+class _VideoMeta:
+    """已经 **落盘** 的 视频 —— 只 留 元信息, 帧 不 在 内存 里.
+
+    长片 (20 分钟) 走 流式 写出: 每个 窗口 出 完 立刻 喂 ffmpeg,
+    所以 这 个 对象 只 描述 "有 多少 帧 / 多 大", 不 占 内存.
+    """
+    def __init__(self, frames, height, width):
+        self.frames = int(frames)
+        self.height = int(height)
+        self.width = int(width)
+
+    @property
+    def shape(self):
+        return (self.frames, self.height, self.width, 3)
+
+    def __len__(self):
+        return self.frames
 
 ACE_LABEL = "com.ours.acestep"
 ACE_PLIST = os.path.expanduser("~/Library/LaunchAgents/com.ours.acestep.plist")
@@ -465,7 +494,7 @@ class Srv:
                 "generated_total":self.generation_tokens,
                 "generated_tokens":self.generation_tokens,
                 "updated":time.strftime("%H:%M:%S")}
-    def _video_windows(self,q,kf_imgs,anchors,ref_imgs=None):
+    def _video_windows(self,q,kf_imgs,anchors,ref_imgs=None,out_path=None):
         """出片 (支持 **链式窗口**): chain_windows>1 时, 逐 个 窗口 生成,
         上一 个 窗口 的 末帧 作为 下一 个 窗口 的 首帧 条件 —— 画面 连续, 不 断片.
         (闭源 的 H3 chain_windows=1-6 就 是 这个 意思: 长 片 由 窗口 串 起来.)"""
@@ -480,7 +509,23 @@ class Srv:
         steps=int(q.get("steps",["8"])[0])
         seed=int(q.get("seed",["0"])[0])
         h_=q.get("height",[None])[0]; w_=q.get("width",[None])[0]
-        windows=max(1,min(6,int(q.get("chain_windows",["1"])[0] or 1)))
+        windows=max(1,min(VIDEO_MAX_WINDOWS,int(q.get("chain_windows",["1"])[0] or 1)))
+        # —— 自动 拆 窗口 (内存 压力 的 根 治理) ——
+        # 打包 行数 ∝ 时长, 内存 峰值 ∝ 行数. 一 条 8.7 秒 的 片 子 (6.5 万行) 一次 就 把
+        # 激活 顶 出 去, macOS 只能 压缩 → 每 步 从 28 秒 变 120 秒, 而且 系统 回 不 来.
+        # 所以 超 了 行数 上限 就 自动 拆 成 几个 窗口 串 起来: 长片 一样 出,
+        # 只是 每 个 窗口 的 峰值 有界 —— 这 就是 「20 分钟 的 长片」 的 答案.
+        n_auto=self._video_auto_windows(sec,int(w_) if w_ else 1344,int(h_) if h_ else 768)
+        if n_auto>windows:
+            if n_auto>VIDEO_MAX_WINDOWS:
+                print("[video] 这 条 太长 (要 %d 个 窗口, 最多 %d) —— 请 分段 出"
+                      % (n_auto,VIDEO_MAX_WINDOWS),file=sys.stderr,flush=True)
+                raise MemGuardError(
+                    "这条片子太长: 打包需要 %d 个窗口 (上限 %d)。请拆成几段分别出片。"
+                    % (n_auto,VIDEO_MAX_WINDOWS))
+            windows=n_auto
+            print("[video] 行数 超限 → 自动 拆 成 %d 个 窗口 (每 个 ≤ %.0f 行)"
+                  % (windows,VIDEO_MAX_ROWS),file=sys.stderr,flush=True)
         if windows==1:
             return eng.generate(prompt,sec,steps,seed,
                                 height=int(h_) if h_ else None,
@@ -496,6 +541,11 @@ class Srv:
             keep=[i for i,a in zip(kf_imgs or [],anchors) if a!="last"]
             cur=keep
             cur_anchors=tuple(a for a in cur_anchors if a!="last")
+        # —— 长片 **边 出 边 写** (不 在 内存 里 攒 整条) ——
+        # 20 分钟 = 240 条 5 秒片 = 28800 帧 ≈ 89GB —— 老 做法 (list + concatenate)
+        # 直接 把 机器 顶 爆. 现在 每个 窗口 出 完 立刻 喂 给 ffmpeg, 内存 峰值
+        # 跟 出 一 条 5 秒片 一样.
+        writer=None
         for wi in range(windows):
             # 窗口 多了 就 用 最后 一 条 兜底 (跟 ComfyUI Continuum 一样: 不足 的 补 尾条)
             if chain_prompts:
@@ -508,16 +558,87 @@ class Srv:
                            images=cur or None,
                            keyframe_anchors=cur_anchors,
                            ref_images=ref_imgs or None)
-            vids.append(r.video); auds.append(r.audio); sr=r.sample_rate; fps=r.fps
+            if writer is None and out_path and wi==0:
+                # 第 一 个 窗口 出 完 才 起 ffmpeg —— 因为 要 知道 真实 的 fps / 画布 大小
+                try:
+                    import video_stream
+                    _v=r.video
+                    writer=video_stream.VideoStreamWriter(
+                        out_path,fps=int(getattr(r,"fps",24) or 24),
+                        width=int(_v.shape[2]),height=int(_v.shape[1]))
+                except Exception as e:
+                    print("[video] 流式 写出 起 不 了 (%s) —— 退回 内存 拼接" % e,
+                          file=sys.stderr,flush=True)
+                    writer=None
+            if writer is not None:
+                # 立刻 落盘 —— 帧 从 内存 里 走 掉
+                writer.write(r.video)
+                writer.write_audio(r.audio)
+                sr=r.sample_rate; fps=r.fps
+            else:
+                vids.append(r.video); auds.append(r.audio); sr=r.sample_rate; fps=r.fps
             if wi<windows-1:
                 from PIL import Image
                 cur=[Image.fromarray(np.ascontiguousarray(r.video[-1]))]
                 cur_anchors=("first",)
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception as e:
+                print("[video] 流式 收尾 失败: %s" % e,file=sys.stderr,flush=True)
+                try:
+                    writer.abort()
+                except Exception:
+                    pass
+                raise
+            class _S: pass
+            o=_S()
+            o.video=_VideoMeta(writer.frames,int(h_) if h_ else 0,int(w_) if w_ else 0)
+            o.audio=None; o.sample_rate=sr or 32000; o.fps=fps or 24
+            o.streamed=True; o.path=out_path
+            print("[video] 流式 写完: %s (%s 帧) —— 内存 里 从没 攒 过 整条"
+                  % (out_path,writer.frames),file=sys.stderr,flush=True)
+            return o
         video=np.concatenate(vids,axis=0)
         audio=np.concatenate(auds,axis=1)
         class _R: pass
         o=_R(); o.video=video; o.audio=audio; o.sample_rate=sr; o.fps=fps
+        o.streamed=False; o.path=None
         return o
+
+    def _video_auto_windows(self,sec,w,h):
+        """这条 片子 打包 出来 有 多少 行 / 需要 拆 几 个 窗口 才 不 超 内存 预算.
+
+        行数 公式 (跟 port 的 packing 一致):
+            rows_per_frame = (latent_h // patch_h) * (latent_w // patch_w)
+            rows          = 视频 latent 帧数 × rows_per_frame + 音频行 + 条件行 + 文本行
+        """
+        try:
+            from minimax_h3_mlx.packing import (FPS, align_num_frames,
+                                                 video_latent_num_frames,
+                                                 audio_latent_num_frames,
+                                                 AUDIO_CHANNELS)
+            eng=self.engines.get("video")
+            pipe=getattr(eng,"pipe",None)
+            if pipe is None:
+                return 1
+            # VAE 可能 被 临时 放掉 (出片 中间 用 不 上) —— 用 引擎 记 下 的 参数.
+            ratio=getattr(eng,"_spatial_ratio",16)
+            _,ph,pw=getattr(eng,"_patch",(1,2,2))   # patch_size 是 (时间, 高, 宽)
+            lh,lw=h//ratio,w//ratio
+            if lh<ph or lw<pw:
+                return 1
+            rpf=(lh//ph)*(lw//pw)
+            frames=align_num_frames(max(1,int(round(sec*FPS))))
+            lat=video_latent_num_frames(frames)
+            rows=lat*rpf+audio_latent_num_frames(frames)*AUDIO_CHANNELS
+            if rows<=VIDEO_MAX_ROWS:
+                return 1
+            import math
+            return int(math.ceil(rows/VIDEO_MAX_ROWS))
+        except Exception as e:
+            print("[video] 行数 估算 失败 (%s) —— 不 拆 窗口" % e,file=sys.stderr,flush=True)
+            return 1
     def _do_video(self,q,done=None):
         sid=q.get("session",[None])[0]
         hold=sid is not None and self.session_active(sid)
@@ -528,10 +649,21 @@ class Srv:
             raise RuntimeError("已 有 出片 在 跑, 一次 只 出 一 片, 稍 后 再试")
         # 冷却 + 内存 体检 —— 必须 在 锁 内 (顺序 才 算数), 也 必须 在 _video_busy=True 之前
         # (这 时 才 能 安全 地 卸载 视频 引擎 自愈). 详见 _video_mem_guard.
-        self._video_cooldown()
-        self._video_mem_guard()
-        self._video_busy=True
+        # 跨进程 GPU 锁 —— 用户 的 要求: "我一直要求的都是串行".
+        # 进程 内 的 video_lock 只 管 一个 进程: 两个 进程 (server + 探针 / 两个 server)
+        # 各 锁 各 的 → 一起 抢 GPU, 显存 需求 叠加 → 撞 压缩器 → 每个 都 慢 5-10 倍.
+        _gpu_guard=mlx_mem.gpu_lock("出片",timeout=VIDEO_WAIT_MAX)
         try:
+            _gpu_guard.__enter__()
+        except Exception:
+            self.video_lock.release()
+            raise
+        try:
+            # 冷却 + 内存 体检 —— 必须 在 锁 内 (顺序 才 算数), 也必须 在 _video_busy=True 之前
+            # (这 时 才 能 安全 地 卸载 视频 引擎 自愈). 详见 _video_mem_guard.
+            self._video_cooldown()
+            self._video_mem_guard()
+            self._video_busy=True
             # 视频 模型 (h3-4bit / wan2-ti2v-5b) —— 决定 用 哪个 引擎
             mid=(q.get("model") or [None])[0]
             self.load("video", mid)
@@ -562,7 +694,19 @@ class Srv:
                     ref_imgs.append(Image.open(_io.BytesIO(_b64.b64decode(raw))).convert("RGB"))
                 except Exception as e:
                     print("[video] 参考图 读 不 了: %s" % e,file=sys.stderr,flush=True)
-            res=self._video_windows(q,kf_imgs,tuple(anchors),ref_imgs or None)
+            # 输出 路径 **先** 定 下来 —— 长片 走 流式 写出 时, 帧 直接 写 进 这个 文件,
+            # 内存 里 不 攒. (短片 还是 老 路径: 生成 完 再 save_mp4.)
+            _odir=q.get("out_dir",[None])[0]
+            if _odir:
+                try:
+                    os.makedirs(_odir, exist_ok=True)
+                    out=outputs.path_for("video","mx_video","",sub=os.path.basename(_odir.rstrip("/")))
+                except Exception:
+                    out=outputs.base_for("video","mx_video")
+            else:
+                out=outputs.base_for("video","mx_video")
+            res=self._video_windows(q,kf_imgs,tuple(anchors),ref_imgs or None,
+                                    out_path=out+".mp4")
             # —— 记 一次 实测 速度 (界面 用 它 估 预计 耗时) ——
             try:
                 _st=int((q.get("steps") or ["0"])[0] or 0)
@@ -588,29 +732,36 @@ class Srv:
                 print("[video] 实测: %.1f 秒 (%s 步, %sx%s, %s 帧, %s 行, %.1f 秒/步)" % (
                     self.last_video_sec,_st,self.last_video_w,self.last_video_h,
                     self.last_video_frames,_rows,_sps),file=sys.stderr,flush=True)
+                print("[video] 内存: %s" % mlx_mem.line("出片"),file=sys.stderr,flush=True)
             except Exception:
                 pass
-            # 批量 出片 时 产物 落 批次 目录 (out_dir 传 进来) —— 不然 一堆 片 混 在 视频 根目录
-            _odir=q.get("out_dir",[None])[0]
-            if _odir:
-                try:
-                    os.makedirs(_odir, exist_ok=True)
-                    out=outputs.path_for("video","mx_video","",sub=os.path.basename(_odir.rstrip("/")))
-                except Exception:
-                    out=outputs.base_for("video","mx_video")
-            else:
-                out=outputs.base_for("video","mx_video")
-            try:
-                from minimax_h3_mlx.media import save_mp4
-                save_mp4(out+".mp4",res.video,res.fps,res.audio,res.sample_rate)
+            if getattr(res,"streamed",False):
+                # 流式 写出 的 长片 —— 文件 已经 在 out.mp4 那里 了
                 fr=f"file://{out}.mp4"
-            except Exception:
-                from minimax_h3_mlx.media import save_frames,save_wav
-                save_frames(out,res.video); save_wav(out+".wav",res.audio,res.sample_rate); fr=f"file://{out}"
+            else:
+                try:
+                    from minimax_h3_mlx.media import save_mp4
+                    save_mp4(out+".mp4",res.video,res.fps,res.audio,res.sample_rate)
+                    fr=f"file://{out}.mp4"
+                except Exception:
+                    from minimax_h3_mlx.media import save_frames,save_wav
+                    save_frames(out,res.video); save_wav(out+".wav",res.audio,res.sample_rate); fr=f"file://{out}"
         finally:
             self._video_busy=False
+            _exc=sys.exc_info()[1]
+            if _exc is not None:
+                import traceback
+                print("[video] 出片 失败: %s" % _exc,file=sys.stderr,flush=True)
+                traceback.print_exc()
+            # 每 一 条 结束 都 把 MLX 的 缓存 还 给 系统 —— 否则 批次 越 跑 RSS 越 高,
+            # 挤 到 macOS 去 压缩 (压缩器 40G+ → 每 步 从 28 秒 变 120 秒, 且 回 不 来).
+            mlx_mem.trim("出片后")
             # 下 一 片 先 缓 一 缓 (让 压缩器 把 内存 吐 回来)
             self._video_cooldown_until=time.time()+VIDEO_COOLDOWN_S
+            try:
+                _gpu_guard.__exit__(None,None,None)
+            except Exception:
+                pass
             self.video_lock.release()
         # 出完不卸 — 只由 置 闲 计 时 器 (30min) 或 手 动 /unload 决 定 卸
         self.touch("video")
@@ -905,6 +1056,8 @@ class Srv:
         reserve = self.os_reserve_gib or 0
         t0 = time.time()
         unloaded = False
+        # 先 把 MLX 的 缓存 还 给 系统 —— 让 「可用内存」 这个 数字 反映 真 实 情况.
+        mlx_mem.trim("出片前")
         while True:
             m = mem_stat()
             if not m:
@@ -928,7 +1081,8 @@ class Srv:
             if time.time() - t0 > VIDEO_MEM_WAIT_MAX:
                 raise MemGuardError(
                     "内存不够 出片: %s。已等 %d 秒 还是 不够 —— 先 等 一会儿, "
-                    "或去「模型」页卸载别的模型。" % ("；".join(bad), int(VIDEO_MEM_WAIT_MAX)))
+                    "或去「模型」页卸载别的模型。%s"
+                    % ("；".join(bad), int(VIDEO_MEM_WAIT_MAX), mlx_mem.line("体检")))
             time.sleep(10)
 
     def record_library(self, kind, path, model="", prompt="", preview=""):
@@ -2959,12 +3113,17 @@ def main():
     srv.kv_quant=a.kv_quant; srv.timeout=a.timeout; srv.log_level=a.log_level
     srv.prefix_cache_mem=a.prefix_cache_mem; srv.prefix_cache_disk=a.prefix_cache_disk
     H.srv=srv; threading.Thread(target=H.srv.tick,daemon=True).start()
+    # MLX 内存 上限 —— 默认 是 "物理内存" (97.9G), 等于 告诉 MLX "随便 用":
+    # 它 就 会 一路 顶 到 macOS 开始 压缩 才 停, 于是 每 步 从 28 秒 变 120 秒.
+    # 改 成 物理 - 余量, MLX 就 自己 把 缓存 吐 回 去 (而不是 让 系统 去 压缩).
+    _lim=mlx_mem.apply_limits(reserve_gib=max(a.os_reserve_gib,10))
     # 资料库: 后台 扫 一次 产物 目录 (补 回 重启 前 生成 的 卡片) —— 不 阻塞 启动
     try: srv.start_library_scan()
     except Exception: pass
     print(f"[mlx_server] 自 研 多 模 态 服 务 {a.host}:{a.port} "
           f"(视 频 排 他 + 置 闲 {a.idle_evict_secs}s 自动 卸 / 可 用 <{MIN_FREE_GIB}G 拒 视 频 / "
-          f"os-reserve {a.os_reserve_gib}G)",file=sys.stderr,flush=True)
+          f"os-reserve {a.os_reserve_gib}G / MLX 上限 {_lim.get('memory_limit_gib')}G)",
+          file=sys.stderr,flush=True)
     # ThreadingHTTPServer: LLM 加 载 2min+ 时 不 会 堵 住 /health 等 其 它 请 求
     class HttpSrv(ThreadingHTTPServer):
         # listen backlog 默认 只有 5: 控制台 一开 就 并行 打 好几 个 接口

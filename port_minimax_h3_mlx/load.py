@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 
 import mlx.core as mx
+
+from . import mlx_io
 from mlx.utils import tree_flatten, tree_unflatten
 
 from .config import DiTConfig
@@ -104,7 +106,7 @@ def load_dit(
 
     for shard in shard_paths(model_dir):
         started = time.perf_counter()
-        loaded = mx.load(str(shard))
+        loaded = mlx_io.load_safetensors(shard)
         for key, tensor in loaded.items():
             if key in SKIP_KEYS:
                 continue
@@ -179,7 +181,7 @@ def load_video_vae(model_dir: str | Path, strict: bool = True):
 
     weights: dict[str, mx.array] = {}
     unexpected: list[str] = []
-    for key, tensor in mx.load(str(model_dir / "source" / "model.safetensors")).items():
+    for key, tensor in mlx_io.load_safetensors(model_dir / "source" / "model.safetensors").items():
         # An all-zero buffer of the masked-autoencoding objective; the decoder never reads it.
         if key == "decoder.mask_token":
             continue
@@ -241,7 +243,7 @@ def load_audio_vae(model_dir: str | Path, strict: bool = True):
     model = AudioVAE(config)
     expected = {key for key, _ in tree_flatten(model.parameters())}
 
-    raw = dict(mx.load(str(model_dir / "model.safetensors")))
+    raw = dict(mlx_io.load_safetensors(model_dir / "model.safetensors"))
     weights: dict[str, mx.array] = {}
     unexpected: list[str] = []
 

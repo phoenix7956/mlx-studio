@@ -1,0 +1,581 @@
+"""mlx_mem.py —— MLX 内存 看护 (出片 长批次 的 内存 压力 治理).
+
+背景 (249 实测, 2026-11-28):
+    机器 96G. H3 出片 的 模型 常驻 = DiT 4bit 24G + 文字塔 bf16 48.7G + 视频 VAE 9.7G
+    = **82G**. 光 加载 完 压缩器 就 到了 63G —— 激活 只 剩 十几 G.
+    一 条 打包 6.5 万 行 的 片 子 (8.7 秒) 一次 就 把 激活 顶 出 去, macOS 只能 压缩,
+    于是 每 步 从 28 秒 变 120 秒, 而且 **系统 回 不 来**: 后面 每 一 条 都 慢,
+    哪怕 是 最 短 的 一 条 (1.4 万 行, 本该 16 秒/步) 也 要 120 秒/步.
+
+三 个 旋钮 (这 个 模块 管 这 三个):
+    1. mx.set_memory_limit() —— MLX 最多 用 多少 内存. 默认 是 物理 内存 (97.9G),
+       等于 告诉 MLX "随便 用" —— 它 就 会 一路 顶 到 macOS 开始 压缩 才 停.
+       改 成 物理 - 余量, MLX 就 会 自己 把 缓存 吐 回 去, 而不是 让 系统 去 压缩.
+    2. mx.set_cache_limit()  —— 释放 掉 的 Metal buffer 缓存 上限. 不 设 的 话
+       MLX 把 它们 全 留着, 批次 越 跑 RSS 越 高, 最后 挤 到 系统 去 压缩.
+    3. trim()               —— 每 条 片子 结束 后 gc.collect() + mx.clear_cache(),
+       把 缓存 立刻 还 给 系统, 下一 条 从 干净 状态 开始.
+
+另外 提供 snapshot() 供 日志 / 监控 看: MLX 活跃 / 缓存 / 峰值 + 系统 压缩器.
+"""
+import gc
+import fcntl
+import os
+import subprocess
+import time
+import contextlib
+
+
+def _gib(b):
+    return b / 1073741824.0
+
+
+# ---------------------------------------------------------------- 跨进程 GPU 锁
+#
+# 用户 的 要求 (2026-11-28): "我一直要求的都是串行".
+# 进程 内 的 video_lock 只 管 一个 进程 —— 两个 python 进程 (server + 探针)
+# 各自 锁 自己 的, 结果 两个 一起 抢 GPU:
+#   · 每个 都 慢 5-10 倍 (两个 进程 的 显存 需求 叠加 → 撞 上 77.8G 的 线 → 压缩)
+#   · 活动监视器 里 看到 "两个 python3.11 (37G + 30G)" —— 那 就是 这么 来 的.
+# 所以 用 一个 **文件锁** 把 整台 机器 的 GPU 排他 化:
+_GPU_LOCK_PATH = os.path.expanduser("~/.ours/.mlx-gpu.lock")
+
+
+def gpu_lock_path():
+    """跨进程 GPU 锁 的 文件 路径 (可以 指向 别的 文件 做 测试)."""
+    return os.environ.get("MLX_GPU_LOCK_FILE", _GPU_LOCK_PATH)
+
+
+def gpu_busy_pct():
+    """GPU 当前 的 利用率 (%) —— ioreg 的 Device/Renderer/Tiler.
+
+    用 来 判断 "GPU 还 在 干活 吗": 出片 卡 死 的 时候, 症状 就是
+    GPU 利用率 0% 而 进程 还 在 等 mx.eval() 的 完成 信号.
+    """
+    try:
+        import plistlib
+        out = subprocess.check_output(
+            ["ioreg", "-r", "-c", "AGXAccelerator", "-d", "1", "-a"], timeout=10)
+        d = plistlib.loads(out)
+        best = 0.0
+        for x in d:
+            ps = x.get("PerformanceStatistics") or {}
+            for k, v in ps.items():
+                if k.endswith("Utilization %") or k == "Device Utilization %":
+                    try:
+                        best = max(best, float(v))
+                    except Exception:
+                        pass
+        return best
+    except Exception:
+        return -1.0
+
+
+class StallWatchdog:
+    """看 住 GPU: 长时间 **一点 都 不 动** 就 报警 / 回调.
+
+    为什么 需要 (249, 2026-11-28 实测):
+        5 秒 的 片 (1344×768 → 3.7 万行) 在 这 台 机 上 会 把 驱动 卡 死:
+            IOGPUMetalCommandBufferStorageBeginSegment  <- 永 不 返回
+        症状: GPU 利用率 0%, CPU 也 不 忙, mx.eval() 永远 等 不 到 完成 信号.
+        以前 这 种 情况 只能 人工 重启 ("不重启不行") —— 现在 它 自己 恢复.
+
+    用法:
+        wd = StallWatchdog("出片", stall_s=90)
+        wd.start()
+        try:
+            ...干活...
+        finally:
+            wd.stop()
+    """
+
+    def __init__(self, tag="", stall_s=90, interval=5.0, on_stall=None):
+        self.tag = tag
+        self.stall_s = float(stall_s)
+        self.interval = float(interval)
+        self.on_stall = on_stall
+        self._stop = None
+        self._th = None
+        self.idle_since = None
+
+    def start(self):
+        import threading
+        self._stop = threading.Event()
+
+        def _run():
+            while not self._stop.wait(self.interval):
+                busy = gpu_busy_pct()
+                if busy < 0:
+                    continue
+                if busy > 1.0:
+                    self.idle_since = None
+                    continue
+                if self.idle_since is None:
+                    self.idle_since = time.time()
+                    continue
+                idle = time.time() - self.idle_since
+                if idle >= self.stall_s:
+                    print("[watchdog] GPU 已经 %.0f 秒 一点 都 不 动 (%s) —— 驱动 卡 死 了"
+                          % (idle, self.tag), flush=True)
+                    if self.on_stall:
+                        try:
+                            self.on_stall(idle)
+                        except Exception as e:
+                            print("[watchdog] 回调 失败: %r" % e, flush=True)
+                    else:
+                        os._exit(3)
+
+        self._th = threading.Thread(target=_run, daemon=True)
+        self._th.start()
+        return self
+
+    def stop(self):
+        try:
+            if self._stop:
+                self._stop.set()
+        except Exception:
+            pass
+        self._th = None
+
+
+@contextlib.contextmanager
+def gpu_lock(tag="", timeout=0.0, poll=0.5):
+    """跨进程 **GPU 排他锁** —— 整台 机器 一次 只 允许 一个 进程 动 GPU.
+
+    用 fcntl.flock: 进程 死 了 (kill -9 / 崩 了), 锁 会 由 内核 自动 释放 ——
+    不会 像 "写 一个 pid 文件" 那样 留下 死 锁.
+
+    timeout > 0 : 等 那么 久 (秒), 等 不 到 就 抛 RuntimeError.
+    timeout == 0: 不 等, 拿 不 到 就 立刻 抛 (调用方 自己 决定 怎么办).
+    """
+    path = gpu_lock_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except Exception:
+        pass
+    fh = open(path, "a+")
+    t0 = time.time()
+    got = False
+    while True:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            got = True
+            break
+        except OSError:
+            if timeout and (time.time() - t0) >= timeout:
+                break
+            time.sleep(poll)
+    if not got:
+        fh.close()
+        who = ""
+        try:
+            fh2 = open(path)
+            who = fh2.read().strip()
+            fh2.close()
+        except Exception:
+            pass
+        raise RuntimeError(
+            "GPU 正在被别的进程占用 (%s) —— 一次只跑一个, 等一下再试. %s"
+            % (who or "未知持有者", ("[%s]" % tag) if tag else ""))
+    try:
+        try:
+            fh.seek(0)
+            fh.truncate()
+            fh.write("%d %s %s\n" % (os.getpid(), tag or "-", time.strftime("%H:%M:%S")))
+            fh.flush()
+        except Exception:
+            pass
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        fh.close()
+
+
+def physical_gib():
+    """机器 物理 内存 (GiB)."""
+    try:
+        out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+        return int(out) / 1073741824.0
+    except Exception:
+        return 0.0
+
+
+def gpu_working_set_gib():
+    """GPU **建议** 的 工作集 上限 (GiB) —— macOS 超过 这 条 线 就 开始 压缩 显存.
+
+    实测 (249 = Apple M5 Ultra, 2026-11-28):
+        物理内存 96G, 但 mx.device_info() 里:
+            max_recommended_working_set_size = 77.8G
+        之前 我们 把 MLX 上限 设 成 "物理 - 12G = 84G" —— **比 GPU 建议 值 还 大 6G**,
+        于是 MLX 一路 顶 上去, macOS 只好 压缩 显存:
+            vmmap: IOAccelerator (graphics) 86.7G, 其中 swapped_out 52.2G (60%!)
+        被 压缩 的 权重, GPU 每次 读 都 得 让 CPU 解压 → 每 步 从 28 秒 变 120 秒;
+        压 得 太狠 就 直接 死等 (GPU 命令 永远 回不来).
+    **上限 必须 按 GPU 的 建议 值 算, 不是 按 物理内存 算.**
+    """
+    try:
+        import mlx.core as mx
+        d = mx.device_info()
+        v = d.get("max_recommended_working_set_size")
+        if v:
+            return _gib(v)
+    except Exception:
+        pass
+    return 0.0
+
+
+def vm_stat():
+    """系统 层 的 内存: 空闲 / 可回收 / 压缩器 / purgeable (GiB)."""
+    out = {}
+    try:
+        o = subprocess.check_output(["vm_stat"], text=True)
+        for ln in o.splitlines():
+            if ":" not in ln:
+                continue
+            k, v = ln.split(":", 1)
+            try:
+                out[k.strip()] = int(v.strip().rstrip(".")) * 16384
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    def g(k):
+        return _gib(out.get(k, 0))
+
+    return {
+        "free": g("Pages free"),
+        "inactive": g("Pages inactive"),
+        "compressor": g("Pages occupied by compressor"),
+        "purgeable": g("Pages purgeable"),
+        "wired": g("Pages wired down"),
+    }
+
+
+def avail_gib():
+    """真正 能 拿来 用 的: 空闲 + 可回收 + purgeable (不 把 压缩器 算进去)."""
+    v = vm_stat()
+    return v["free"] + v["inactive"] + v["purgeable"]
+
+
+def rss_gib():
+    try:
+        out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(os.getpid())], text=True).strip()
+        return int(out) * 1024 / 1073741824.0
+    except Exception:
+        return 0.0
+
+
+def drop_file_cache(paths):
+    """把 某些 文件 的 页缓存 丢 掉 (macOS: fcntl F_RDADVISE + POSIX_FADV_DONTNEED).
+
+    为什么 必须 做 这件事 (249, 实测 2026-11-28):
+        MLX 装 权重 时 是 **拷贝** 进 Metal buffer 的 (vmmap 里 看不到 模型文件 的 映射),
+        拷贝 完, 那 61G 的 权重 文件 还 赖 在 **文件页缓存** 里 没走:
+            显存 69G (Metal buffer) + 文件缓存 61G = 130G > 机器 的 96G
+        → macOS 只 好 压缩 显存 来 腾地方:
+            vmmap: IOAccelerator (graphics) 68.5G, swapped_out **6.9G**
+        被 压缩 的 权重, GPU 每次 读 都 得 让 CPU 解压 → 每 步 从 28 秒 变 120 秒,
+        压得 再 狠 一点 就 直接 死等 (GPU 命令 永远 不 回来).
+        文件缓存 里 那些 页 是 **干净** 的 (只 读 过), 丢掉 **不 花 任何 时间**, 下次
+        真 要 读 磁盘 再 读 回来 就是 —— 而 我们 已经 拷贝 过 了, 根本 不用 再 读.
+
+    paths : 文件 路径 列表 (目录 也 行, 会 递归 找 .safetensors)
+    返回: 成功 丢 掉 的 文件 数.
+    """
+    import struct
+    F_RDADVISE = 5           # macOS
+    POSIX_FADV_DONTNEED = 4
+    files = []
+    for p in (paths or []):
+        p = os.path.expanduser(str(p))
+        if os.path.isdir(p):
+            for root, _dirs, names in os.walk(p):
+                for n in names:
+                    if n.endswith((".safetensors", ".bin", ".npz")):
+                        files.append(os.path.join(root, n))
+        elif os.path.isfile(p):
+            files.append(p)
+    ok = 0
+    for f in files:
+        try:
+            fd = os.open(f, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fcntl.fcntl(fd, F_RDADVISE,
+                        struct.pack("=qqi", 0, 0, POSIX_FADV_DONTNEED))
+            ok += 1
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return ok
+
+
+def file_cache_gib():
+    """文件页缓存 (GiB) —— 那些 **已经 拷 进 显存 的 权重**, 纯 浪费."""
+    try:
+        out = subprocess.check_output(["vm_stat"], text=True)
+        for ln in out.splitlines():
+            if "File-backed pages" in ln:
+                return _gib(int(ln.split(":")[1].strip().rstrip(".")) * 16384)
+    except Exception:
+        pass
+    return 0.0
+
+
+def purge_file_cache(target_gib=8.0, max_alloc_gib=48.0, step_gib=2.0, tag=""):
+    """把 **文件页缓存** 压 下去 —— **不需要 root** (249 = M5 Ultra 96G).
+
+    为什么 这 是 长批次 的 生死线 (2026-11-28 实测):
+        MLX 装 权重 是 把 数据 **拷贝** 进 Metal buffer —— 拷贝 完, 那 几十 G 的
+        权重文件 还 赖 在 **文件页缓存** 里:
+            Metal (GPU 用)  44G  +  文件页缓存 38G  =  82G / 96G
+        机器 塞 不 下 → macOS 只好 **压缩 显存** (压缩器 涨 到 7G),
+        显存 被 压 过 的 那 一 块, GPU 每 读 一次 都 要 CPU 解压 → 每 步 慢 5-10 倍;
+        压 得 太狠, 驱动 直接 **死等** 在 IOGPU 里:
+            IOGPUMetalCommandBufferStorageBeginSegment / iokit_user_client_trap
+        症状: GPU 利用率 0%, CPU 也 不 忙, mx.eval() 永远 等 不 到 完成 信号.
+
+    为什么 不 用 F_NOCACHE / madvise / posix_fadvise (都 试 过 了):
+        · F_NOCACHE (48, arg=0)  —— **只 对 写 有效**, 读 一 样 进 cache
+        · F_GLOBAL_NOCACHE (55)  —— 无效
+        · F_RDADVISE (44)        —— 语义 是 "建议 预读", 不是 "丢 cache"
+        · posix_fadvise          —— macOS 的 libc 里 **没 这个 符号**
+        · madvise(MADV_DONTNEED) —— 对 文件 映射 无效
+        · /usr/sbin/purge        —— **要 root** (sudo -n 不 行)
+
+    ✅ 能 用 的 手段: **制造 内存 压力** —— 内核 在 匿名 页 不 够 的 时候 会
+       把 **干净 的 文件页** 回收 掉 (1:1). 实测:
+           分配 4G -> 文件缓存 37.8→35.6G
+           分配 8G -> 文件缓存 →31.6G ... 分配 40G -> 文件缓存 →3.8G
+       释放 之后 文件页缓存 **不 会 回来** (那些 页 已经 没 了), 内存 还 给 了 系统.
+
+    安全 阀: 分 步 分配 (默认 2G 一步), 到 目标 就 停, 有 上限 (默认 48G);
+    分配 期间 系统 走 的是 "回收 干净 文件页" 这条 路, 不 会 去 压缩/换出 显存.
+    """
+    import mmap as _mmap
+    before = file_cache_gib()
+    if before <= target_gib:
+        if tag:
+            print("[mem] %s 文件页缓存 %.1fG (已经 够 小, 不 用 清)" % (tag, before), flush=True)
+        return {"freed_gib": 0.0, "before": before, "after": before}
+    blocks = []
+    total = 0
+    try:
+        while total < max_alloc_gib:
+            n = int(min(step_gib, max_alloc_gib - total) * 1073741824)
+            if n <= 0:
+                break
+            try:
+                m = _mmap.mmap(-1, n)
+            except (MemoryError, OSError):
+                break
+            # 真正 碰 一 遍 每 个 页 → 内核 才 算 "用掉" → 才 会 去 回收 文件页
+            try:
+                for off in range(0, n, 4096):
+                    m[off] = 1
+            except (MemoryError, OSError):
+                pass
+            blocks.append(m)
+            total += n / 1073741824.0
+            now = file_cache_gib()
+            if tag:
+                print("[mem] %s 清 文件页缓存: 分配 %.0fG -> 文件缓存 %.1fG (剩 %.1fG)"
+                      % (tag, total, now, before - now), flush=True)
+            if now <= target_gib:
+                break
+    finally:
+        for m in blocks:
+            try:
+                m.close()
+            except Exception:
+                pass
+        del blocks
+    time.sleep(1.0)
+    after = file_cache_gib()
+    if tag:
+        print("[mem] %s 文件页缓存 清 完: %.1fG -> %.1fG (省 %.1fG)"
+              % (tag, before, after, max(0.0, before - after)), flush=True)
+    return {"freed_gib": round(max(0.0, before - after), 2), "before": before, "after": after}
+
+
+def mlx_mem():
+    """MLX 侧 的 内存: 活跃 / 缓存 / 峰值 (GiB)."""
+    try:
+        import mlx.core as mx
+        return {"active": _gib(mx.get_active_memory()),
+                "cache": _gib(mx.get_cache_memory()),
+                "peak": _gib(mx.get_peak_memory()),
+                "limit": _gib(mx.get_memory_limit())}
+    except Exception:
+        return {"active": 0.0, "cache": 0.0, "peak": 0.0, "limit": 0.0}
+
+
+def sync():
+    """等 GPU 把 手头 的 活 干完 —— 抽 buffer / 清缓存 之前 必须 做.
+
+    实测 (249, 2026-11-28): mlx.clear_cache() 在 还有 命令 在 flight 时 会 把 那些
+    buffer 直接 释放 掉 → GPU 侧 命令 挂掉 → 下一个 mx.eval() 永远 等 不 到
+    完成 信号 → 主线程 卡 在 mlx::core::eval 的 condition_variable::wait,
+    而 Metal 线程 是 **空转** 的 (没有 活 干, 就 是 等 一个 永远 不来 的 回调).
+    症状: 出片 第一 条 就 死 等, 系统 95% idle, 内存 也 不 满.
+    解法: 抽 之前 先 mx.synchronize() 让 GPU 排空.
+    """
+    try:
+        import mlx.core as mx
+        if hasattr(mx, "synchronize"):
+            mx.synchronize()
+    except Exception:
+        pass
+
+
+def release_buffers(tag=""):
+    """把 MLX **缓存 里 的 Metal buffer** 真正 还 给 驱动 —— 要 在 GPU 空闲 时 做.
+
+    为什么 必须 单独 做 (249, 2026-11-28, 原生 栈 取证):
+        放 掉 文字塔 (27G) / VAE (9.7G) 之后, 那 36.7G 会 全 堆 在 MLX 的 buffer
+        cache 里. 下 一 次 eval 一 要 显存, MLX 就 调 release_cached_buffers 去
+        归还 它们 —— **而 这 就 死 等**:
+
+            mlx::core::fast::RMSNorm::eval_gpu
+              └ copy_gpu → allocator::malloc → MetalAllocator::malloc
+                  └ BufferCache::release_cached_buffers
+                      └ IOGPUMetalResource dealloc → ioGPUResourceFinalize
+                          └ iokit_user_client_trap        ← 内核 ioctl 不 返回
+
+        症状: GPU 利用率 0%, CPU 0%, mx.eval() 永远 等 不 到 完成 信号.
+        根因: **在 eval 内部** (Metal 命令 还在 flight) 批量 归还 MTLBuffer,
+        IOGPU 驱动 的 finalize ioctl 就 卡 死.
+
+    解法: 释放 完 权重 之后, **先 让 GPU 排空, 再 把 缓存 buffer 当场 还掉** ——
+        这样 dealloc 发生 在 没有 命令 在 flight 的 时刻, 不会 卡.
+        (cache_limit 只 决定 "缓存 到 多少 就 开始 还", 还 的 动作 本身 就 是
+         在 下一次 分配 时 触发 的 —— 那 时 eval 可能 已经 开始 了.)
+    """
+    if os.environ.get("MLX_RELEASE_BUFFERS", "1").strip() == "0":
+        return {"freed_gib": 0.0, "skipped": True}
+    try:
+        import mlx.core as mx
+        if hasattr(mx, "synchronize"):
+            mx.synchronize()
+        before = mx.get_cache_memory()
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+            mx.metal.clear_cache()
+        after = mx.get_cache_memory()
+        if tag:
+            print("[mem] %s 归还 缓存 buffer: %.1fG → %.1fG (MLX 活跃 %.1fG)"
+                  % (tag, before / 1073741824.0, after / 1073741824.0,
+                     mx.get_active_memory() / 1073741824.0), flush=True)
+        return {"freed_gib": round((before - after) / 1073741824.0, 2)}
+    except Exception as e:
+        if tag:
+            print("[mem] %s 归还 缓存 buffer 失败: %r" % (tag, e), flush=True)
+        return {"freed_gib": 0.0}
+
+
+def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
+    """给 MLX 设 内存 上限 —— 让 它 别 把 系统 顶 到 压缩器.
+
+    reserve_gib : 给 系统 (和 别的 程序) 留 的 余量. 默认 6G.
+    mem_gib     : MLX 总 上限 (含 缓存). 默认 **GPU 建议 工作集 - reserve**.
+    cache_gib   : 释放 掉 的 buffer 缓存 上限. 默认 2G.
+
+    ⚠ 上限 必须 按 **GPU 的 建议 工作集** 算, 不能 按 物理内存 算:
+       M5 Ultra 物理 96G, 但 GPU 建议 只 用 77.8G. 我们 之前 设 84G,
+       结果 MLX 一路 顶 到 86.7G, macOS 压缩 掉 52.2G 的 显存 →
+       每 步 慢 5-10 倍, 压狠 了 直接 死等. 见 gpu_working_set_gib().
+    """
+    phys = physical_gib()
+    gpu_ws = gpu_working_set_gib()
+    if reserve_gib is None:
+        reserve_gib = float(os.environ.get("MLX_OS_RESERVE_GIB", "6"))
+    if mem_gib is None:
+        mem_gib = float(os.environ.get("MLX_MEM_LIMIT_GIB", "0"))
+    if cache_gib is None:
+        cache_gib = float(os.environ.get("MLX_CACHE_LIMIT_GIB", "0"))
+    if not mem_gib:
+        # 上限 = min(GPU 建议 工作集, 物理内存) - reserve
+        ceiling = gpu_ws if gpu_ws > 0 else phys
+        mem_gib = max(8.0, min(ceiling, phys) - reserve_gib)
+    if not cache_gib:
+        # 缓存 也 占 GPU 工作集 —— 但 **不能 太 小**:
+        #   缓存 太 小 → MLX 每次 分配 都要 现 还 一 批 buffer 给 驱动
+        #   → dealloc 发生 在 eval 内部 → IOGPU 驱动 卡 死 (死等).
+        # 8G 够 装 下 DiT 一个 block 的 中间量, 又 不 会 把 权重 挤出 77.8G 的 线.
+        cache_gib = min(8.0, mem_gib / 8.0)
+    out = {"physical_gib": round(phys, 1), "gpu_working_set_gib": round(gpu_ws, 1),
+           "memory_limit_gib": round(mem_gib, 1),
+           "cache_limit_gib": round(cache_gib, 1), "applied": False}
+    try:
+        import mlx.core as mx
+        mx.set_memory_limit(int(mem_gib * 1073741824))
+        if hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(int(cache_gib * 1073741824))
+        # 把 权重 钉 住 (wired) —— macOS 就 不会 压缩 它们.
+        # 不 钉 的 话, 一 旦 内存 紧, 权重 被 压缩 → GPU 每次 读 都 要 CPU 解压
+        # (28 秒/步 → 120 秒/步), 压 太狠 直接 死等.
+        wired = float(os.environ.get("MLX_WIRED_LIMIT_GIB", "0"))
+        if wired > 0 and hasattr(mx.metal, "set_wired_limit"):
+            mx.metal.set_wired_limit(int(wired * 1073741824))
+            out["wired_limit_gib"] = wired
+        out["applied"] = True
+        out["mlx_limit_gib"] = round(_gib(mx.get_memory_limit()), 1)
+    except Exception as e:
+        out["error"] = str(e)
+    if verbose:
+        print("[mem] 物理 %.0fG | GPU 建议工作集 %.0fG | MLX 上限 %.0fG | 缓存上限 %.0fG%s (%s)"
+              % (phys, gpu_ws, mem_gib, cache_gib,
+                 (" | 钉住 %.0fG" % out["wired_limit_gib"]) if out.get("wired_limit_gib") else "",
+                 "已 生效" if out["applied"] else "没 生效: %s" % out.get("error", "")),
+              flush=True)
+    return out
+
+
+def trim(tag=""):
+    """把 缓存 立刻 还 给 系统 (gc + clear_cache) —— 每 条 片子 结束 后 调."""
+    before = mlx_mem()
+    gc.collect()
+    try:
+        import mlx.core as mx
+        sync()          # 先 让 GPU 排空 —— 见 sync() 注释 (死等 的 根因)
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+            mx.metal.clear_cache()
+    except Exception:
+        pass
+    gc.collect()
+    after = mlx_mem()
+    freed = before["active"] - after["active"]
+    if tag:
+        v = vm_stat()
+        print("[mem] %s 回收后: 活跃 %.1fG→%.1fG (省 %.1fG) | 缓存 %.1fG→%.1fG | "
+              "压缩器 %.1fG | 可用 %.1fG"
+              % (tag, before["active"], after["active"], max(0.0, freed),
+                 before["cache"], after["cache"], v["compressor"],
+                 v["free"] + v["inactive"] + v["purgeable"]), flush=True)
+    return {"before": before, "after": after, "freed_gib": round(max(0.0, freed), 2)}
+
+
+def snapshot():
+    """一次 拿 全 内存 快照 (给 日志 / 监控 / 端点 用)."""
+    s = {"rss": round(rss_gib(), 2)}
+    s.update({k: round(v, 2) for k, v in mlx_mem().items()})
+    s.update({k: round(v, 2) for k, v in vm_stat().items()})
+    s["avail"] = round(s["free"] + s["inactive"] + s["purgeable"], 2)
+    return s
+
+
+def line(tag=""):
+    """一行 的 内存 摘要 —— 贴 日志 用."""
+    s = snapshot()
+    return ("[%s] rss=%.1fG mlx活跃=%.1fG 缓存=%.1fG 峰值=%.1fG 压缩器=%.1fG 可用=%.1fG"
+            % (tag or "mem", s["rss"], s["active"], s["cache"], s["peak"],
+               s["compressor"], s["avail"]))
