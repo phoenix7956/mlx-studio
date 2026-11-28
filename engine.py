@@ -20,8 +20,13 @@ def _pick_te_quant_dir():
     远 在 GPU 建议 工作集 (77.8G) 之内 → macOS 不 会 启动 压缩器.
     """
     env = os.environ.get("H3M_TE_QUANT_DIR", "").strip()
-    if env:
+    if env and os.path.isdir(env):
         return env
+    if env:
+        # ⚠ env.sh 里 写 的 目录 可能 已经 被 挪 走 (8bit 那份 量化 到 Trash 了).
+        #   直接 照 用 → 文字塔 装 不 上 → 出片 直接 挂. 宁可 自动 挑 一个 存在 的.
+        print("[engine] H3M_TE_QUANT_DIR=%s 不存在 —— 自动 挑 一个" % env,
+              file=sys.stderr, flush=True)
     base = os.path.dirname(os.path.abspath(QUANT_DIR))
     for name in ("h3-te-4bit", "h3-te-8bit"):
         cand = os.path.join(base, name)

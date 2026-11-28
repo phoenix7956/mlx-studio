@@ -71,10 +71,12 @@ VIDEO_MEM_WAIT_MAX   = float(os.environ.get("MLX_VIDEO_MEM_WAIT_MAX", "600"))  #
 # 超 了 就 自动 拆 成 几个 窗口 串 起来 (chain), 每 个 窗口 峰值 有界.
 # 实测 (249, 96G): 2.5 万行 → 28 秒/步 (稳); 6.5 万行 → 422→802 秒/步 (把 系统 推进 压缩器,
 # 而且 回 不 来 —— 后面 每 一 条 都 慢). 4.8 万行 是 留 足 余量 的 折中.
-VIDEO_MAX_ROWS       = float(os.environ.get("MLX_VIDEO_MAX_ROWS", "48000"))
+VIDEO_MAX_ROWS       = float(os.environ.get("MLX_VIDEO_MAX_ROWS", "28000"))
 # 一 条 请求 最多 拆 成 几个 窗口 (chain). 窗口 是 **串行** 的, 每 个 窗口 内存 峰值 有界,
 # 帧 边 出 边 落盘 → 长片 (20 分钟 = 180 个 窗口) 的 内存 峰值 == 一 条 5 秒片.
 VIDEO_MAX_WINDOWS   = int(os.environ.get("MLX_VIDEO_MAX_WINDOWS", "240"))
+# GPU 连续 多少 秒 "一点 都 不 动" 就 判定 驱动 死等 —— 自杀 重启 (别 让 机器 卡 死).
+VIDEO_STALL_S       = float(os.environ.get("MLX_VIDEO_STALL_S", "120"))
 
 # 路由 -> 会 用 到 的 引擎. 请求 进行 中 的 引擎 不能 被 置闲 卸载 (否则 会 跑到 一半 被 卸).
 PATH_KINDS = {
@@ -658,6 +660,13 @@ class Srv:
         except Exception:
             self.video_lock.release()
             raise
+        # 死等 看门狗 —— GPU 长时间 一点 都 不 动 就 自杀 (launchd 会 重启 服务).
+        # 以前 这种 情况 只能 人工 重启 ("不重启不行"); 现在 它 自己 恢复.
+        _wd=None
+        try:
+            _wd=mlx_mem.StallWatchdog("出片",stall_s=VIDEO_STALL_S).start()
+        except Exception:
+            _wd=None
         try:
             # 冷却 + 内存 体检 —— 必须 在 锁 内 (顺序 才 算数), 也必须 在 _video_busy=True 之前
             # (这 时 才 能 安全 地 卸载 视频 引擎 自愈). 详见 _video_mem_guard.
@@ -760,6 +769,11 @@ class Srv:
             self._video_cooldown_until=time.time()+VIDEO_COOLDOWN_S
             try:
                 _gpu_guard.__exit__(None,None,None)
+            except Exception:
+                pass
+            try:
+                if _wd is not None:
+                    _wd.stop()
             except Exception:
                 pass
             self.video_lock.release()
