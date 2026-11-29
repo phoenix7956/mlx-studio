@@ -528,6 +528,12 @@ ENVF="$RUNTIME/env.sh"
   # IOGPU 驱动 会 进入 挂死 状态 (装 完 权重 后 第一个 步 死等, GPU 0%),
   # 静置 十几 分钟 才 恢复 (249 实测 12:23 杀 -> 12:35 能 跑). 下 一 次 出片 先 等.
   echo "export MLX_DRIVER_SETTLE_S=\${MLX_DRIVER_SETTLE_S:-900}"
+  # 显存 余量 (G) —— 决定 MLX 的 上限 (GPU 建议工作集 78G - 余量).
+  # ⚠ 别 给 大: 上限 顶 到 之后 MLX 会 在 eval 内部 批量 dealloc → IOGPU 死等
+  #   (249 实测: 68G 上限 → 第 3 个 窗口 就 卡死; 74G + 窗口之间 trim → 正常).
+  echo "export MLX_OS_RESERVE_GIB=\${MLX_OS_RESERVE_GIB:-4}"
+  echo "export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-12}"
+  echo "export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-68}"
   # 一 首 歌 最长 多少 秒 (引擎 硬 上限) —— 128G 机器 给 到 480
   echo "export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}"
 } > "$ENVF"
