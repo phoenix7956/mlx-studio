@@ -524,6 +524,10 @@ ENVF="$RUNTIME/env.sh"
   echo "export MLX_VIDEO_COOLDOWN_S=\${MLX_VIDEO_COOLDOWN_S:-180}"
   # 看门狗 门槛 (秒) —— 一步 最慢 实测 217 秒, 300 秒 会 误杀 正在 出 的 片子.
   echo "export MLX_VIDEO_STALL_S=\${MLX_VIDEO_STALL_S:-600}"
+  # 驱动 静置 窗口 (秒) —— 服务 被 杀 的 时候 手 里 若 还 抓着 几十 G 显存,
+  # IOGPU 驱动 会 进入 挂死 状态 (装 完 权重 后 第一个 步 死等, GPU 0%),
+  # 静置 十几 分钟 才 恢复 (249 实测 12:23 杀 -> 12:35 能 跑). 下 一 次 出片 先 等.
+  echo "export MLX_DRIVER_SETTLE_S=\${MLX_DRIVER_SETTLE_S:-900}"
   # 一 首 歌 最长 多少 秒 (引擎 硬 上限) —— 128G 机器 给 到 480
   echo "export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}"
 } > "$ENVF"

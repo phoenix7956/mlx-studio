@@ -3,7 +3,7 @@
 模 型 不 驻 留: 置 闲 30min 自 动 卸 或 手 动 /unload; 批 量 跑 批 不 逐 段 卸.
 内 存 守 门: 可 用 <15G 拒 绝 起 视 频. 出 片 排 他 (一 次 一 片, 串 行).
 /v1/* = 壳 兼 容 层 (MLX-Serve Studio 壳 直 接 调 这 组 端 点), 打 我 们 自 己 的 内 核."""
-import os, sys, time, json, threading, argparse, subprocess, queue, re
+import os, sys, time, json, threading, argparse, subprocess, queue, re, signal
 import traceback
 import hashlib, base64
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -402,6 +402,46 @@ class Srv:
         self._lib_scan_t=0.0
         self._load_library()
         self.decode_tok_s=0.0; self.prefill_tok_s=0.0; self.ttft_ms=0.0; self._ttft_n=0
+        # —— 驱动 静置 闸 ——
+        # 上 次 服务 是 被 看门狗 杀 的 → 249 的 IOGPU 驱动 可能 还 在 "挂死" 状态:
+        # 装 完 权重 之后 第一个 去噪 步 永远 等 不 到 完成 信号 (GPU 0%).
+        # 静置 十几 分钟 之后 自己 好 (实测: 12:23 杀 -> 12:35 能 跑).
+        # 所以: 启动 时 读 崩溃 标记, 出片 前 先 等 到 静置 窗口 结束.
+        self.driver_settle_until=0.0
+        try:
+            _age=mlx_mem.crash_age_s()
+            if _age is None:
+                # 没有 看门狗 标记, 但 "上 一个 实例 死 的 时候 手 里 有 权重" 也 算 ——
+                # 那种 被 杀 一样 会 让 驱动 挂 死 (显存 回收 不 回来).
+                # ⚠ 只 在 "上 一个 实例 死 得 不 干净" 时 才 算 —— 干净 重启 (SIGTERM)
+                #   不 用 白 等 15 分钟.
+                if mlx_mem.server_was_killed():
+                    _age=mlx_mem.gpu_loaded_age_s()
+            if _age is not None:
+                _win=mlx_mem.driver_settle_s()
+                if _age < _win:
+                    self.driver_settle_until=time.time()+(_win-_age)
+                    print("[mlx_server] ⚠ 上 次 是 被 杀 的 (%.0f 秒 前) —— 出片 前 要 静置 %d 秒"
+                          " (249 的 驱动 被 杀 后 会 挂 死, 显存 也 回收 不 回来)"
+                          % (_age, int(_win-_age)), file=sys.stderr, flush=True)
+                else:
+                    mlx_mem.clear_crash()
+        except Exception:
+            pass
+
+    def _driver_settle_wait(self):
+        """出片 前 等 驱动 静置 —— 被 杀 过 之后 必须 等, 否则 又 死 等."""
+        until=getattr(self,"driver_settle_until",0.0) or 0.0
+        now=time.time()
+        if now>=until:
+            return
+        wait=int(until-now)
+        print("[video] 驱动 刚 被 杀 过 —— 静置 %d 秒 再 出片 "
+              "(249: 被 杀 会 让 IOGPU 挂死, 大 显存 装 不 下 就 死 等)"%wait,
+              file=sys.stderr,flush=True)
+        while time.time()<until:
+            time.sleep(min(15.0,max(0.0,until-time.time())))
+        print("[video] 静置 完, 开始 出片",file=sys.stderr,flush=True)
     def models_resp(self):
         """给 api_full 用: 模型 清单 (catalog + --model-dir 扫描 + 在位 状态)."""
         # 扫描 出来 的 模型 要 一并 返回 —— 漏 掉 的 话 --model-dir / 「重扫」 都 白 做
@@ -690,6 +730,8 @@ class Srv:
         try:
             # 冷却 + 内存 体检 —— 必须 在 锁 内 (顺序 才 算数), 也必须 在 _video_busy=True 之前
             # (这 时 才 能 安全 地 卸载 视频 引擎 自愈). 详见 _video_mem_guard.
+            # 驱动 静置 闸 —— 上 次 被 杀 过 的话, 先 等 驱动 回收 显存.
+            self._driver_settle_wait()
             self._video_cooldown()
             self._video_mem_guard()
             self._video_busy=True
@@ -769,6 +811,12 @@ class Srv:
                     self.last_video_sec,_st,self.last_video_w,self.last_video_h,
                     self.last_video_frames,_rows,_sps),file=sys.stderr,flush=True)
                 print("[video] 内存: %s" % mlx_mem.line("出片"),file=sys.stderr,flush=True)
+            except Exception:
+                pass
+            # 真 出 成功 一 片 —— 驱动 证明 健康, 崩溃 标记 可以 清 了.
+            try:
+                mlx_mem.clear_crash()
+                self.driver_settle_until=0.0
             except Exception:
                 pass
             if getattr(res,"streamed",False):
@@ -969,6 +1017,11 @@ class Srv:
                     from engine import Engine
                     e=Engine(); e.model_id=mid; e.load()
                 self.engines["video"]=e
+                # 记 一笔 "手 里 有 权重" —— 万一 被 杀, 下 一个 实例 要 先 静置.
+                try:
+                    mlx_mem.mark_gpu_loaded("video")
+                except Exception:
+                    pass
             elif kind=="image":
                 # 按 model id 选 引擎: mflux 那 两个 (Z-Image / MOSS) 走 mflux,
                 # 其余 (Krea-2-Turbo) 走 我们 自研 的 krea2_engine.
@@ -1341,6 +1394,10 @@ class Srv:
                     if hasattr(e, "unload"):
                         e.unload()
                 self.engines.clear()
+            try:
+                mlx_mem.clear_gpu_loaded()
+            except Exception:
+                pass
         _flush()
         return True
 
@@ -3177,6 +3234,23 @@ def main():
     if a.wired_margin_gib<2 or a.wired_margin_gib>32:
         a.wired_margin_gib=8
     srv=Srv()
+    # —— 崩溃 检测 ——
+    # 服务 起来 时 记 一笔 ".server_running"; 干净 退出 (SIGTERM) 时 清掉.
+    # 下 一个 实例 启动 时 看 这 个 标记: 还在 → 上 一个 死 得 不 干净 (被 杀/崩)
+    # → 如果 它 手 里 还 抓着 权重, 出片 前 先 静置 (249 的 驱动 被 杀 后 会 挂死).
+    try:
+        mlx_mem.mark_server_running()
+        import atexit
+        atexit.register(mlx_mem.clear_server_running)
+        def _mlx_bye(signum, frame):
+            try: mlx_mem.clear_server_running()
+            except Exception: pass
+            os._exit(0)
+        for _s in (signal.SIGTERM, signal.SIGINT):
+            try: signal.signal(_s, _mlx_bye)
+            except Exception: pass
+    except Exception:
+        pass
     srv.os_reserve_gib=a.os_reserve_gib; srv.wired_margin_gib=a.wired_margin_gib
     srv.idle_evict_secs=a.idle_evict_secs; srv.max_resident_models=a.max_resident_models
     srv.prefix_cache_mem=a.prefix_cache_mem; srv.prefix_cache_disk=a.prefix_cache_disk

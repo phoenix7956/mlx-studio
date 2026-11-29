@@ -31,6 +31,164 @@ def _gib(b):
     return b / 1073741824.0
 
 
+# ------------------------------------------------------- 崩溃 标记 + 驱动 静置
+#
+# 249 实测 (2026-11-29, 12:00-12:35): 在 出片 **途中** 把 服务 杀掉, 会 让
+# IOGPU 驱动 进入 一个 很 难 缠 的 状态:
+#   · 下一个 进程 装 完 权重 (40G+) 之后, 第一个 去噪 步 **永远 等 不 到** 完成 信号
+#     (GPU 利用率 0%, 主线程 卡 在 mlx::core::eval 的 condition_variable::wait);
+#   · 但 **小 的** GPU 操作 (matmul / mx.zeros) 完全 正常 —— 所以 驱动 没 坏;
+#   · 杀 一个 **空闲 的** 服务 (没 装 权重) **不 会** 触发 这 个 状态;
+#   · 静置 **十几 分钟** (249 上 12:23 杀 → 12:35 就能 跑) 之后 自己 好.
+# 结论: **被 杀 的 时候 手 里 还 抓着 几十 G 显存** → 驱动 要 很久 才 回收 得 回来.
+# 所以: 杀 之前 记 一笔, 下 一 次 出片 先 等 静置 窗口 —— 别 撞 同一个 坑.
+
+CRASH_FILE = ".last_crash"
+
+
+def _crash_path():
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_server")
+    try:
+        os.makedirs(home, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(home, CRASH_FILE)
+
+
+def mark_crash(tag=""):
+    """记 一笔 "刚刚 被 杀 过" —— 出片 前 要 先 静置."""
+    try:
+        with open(_crash_path(), "w") as f:
+            f.write("%.3f %s\n" % (time.time(), tag))
+        return True
+    except Exception:
+        return False
+
+
+def crash_age_s():
+    """距离 上 次 被 杀 过了 多少 秒 (没 被 杀 过 就 返回 None)."""
+    try:
+        p = _crash_path()
+        if not os.path.exists(p):
+            return None
+        with open(p) as f:
+            parts = f.read().split()
+        return max(0.0, time.time() - float(parts[0]))
+    except Exception:
+        return None
+
+
+def clear_crash():
+    """驱动 已 证明 健康 (真 出 成功 一 片) —— 清 掉 标记."""
+    try:
+        p = _crash_path()
+        if os.path.exists(p):
+            os.replace(p, p + ".old")   # rm 被 拦 -> 改名 挪 走
+    except Exception:
+        pass
+
+
+def driver_settle_s(default=900):
+    """静置 窗口 (秒) —— 被 杀 过 之后, 出片 前 要 等 多久."""
+    try:
+        return float(os.environ.get("MLX_DRIVER_SETTLE_S", str(default)))
+    except Exception:
+        return float(default)
+
+
+GPU_LOADED_FILE = ".gpu_loaded"
+SERVER_RUNNING_FILE = ".server_running"
+
+
+def _gpu_loaded_path():
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_server")
+    try:
+        os.makedirs(home, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(home, GPU_LOADED_FILE)
+
+
+def mark_gpu_loaded(tag=""):
+    """视频 权重 装 上 了 —— 记 一笔.
+
+    服务 被 杀 的 时候 如果 手 里 还 抓着 几十 G 显存, IOGPU 驱动 要 很久 才 回收 得
+    回来 (249 实测: 杀 完 十几 分钟 才 能 再 装). 这个 标记 让 下 一个 实例 知道
+    "上 一个 实例 死 的 时候 手 里 有 权重" → 出片 前 先 静置.
+    """
+    try:
+        with open(_gpu_loaded_path(), "w") as f:
+            f.write("%.3f %s\n" % (time.time(), tag))
+        return True
+    except Exception:
+        return False
+
+
+def clear_gpu_loaded():
+    """权重 卸 干净 了 —— 清 标记."""
+    try:
+        p = _gpu_loaded_path()
+        if os.path.exists(p):
+            os.replace(p, p + ".old")
+    except Exception:
+        pass
+
+
+def gpu_loaded_age_s():
+    """上 一个 实例 死 的 时候 手 里 有 没有 抓着 权重 (没 就 None)."""
+    try:
+        p = _gpu_loaded_path()
+        if not os.path.exists(p):
+            return None
+        with open(p) as f:
+            parts = f.read().split()
+        return max(0.0, time.time() - float(parts[0]))
+    except Exception:
+        return None
+
+
+def _server_running_path():
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_server")
+    try:
+        os.makedirs(home, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(home, SERVER_RUNNING_FILE)
+
+
+def mark_server_running():
+    """服务 起来 了 —— 记 一笔.
+
+    跟 `.gpu_loaded` 配对 用: 上 一个 实例 死 的 时候
+    · `.server_running` **还在** → 死 得 不 干净 (被 杀 / 崩) → 可能 手 里 有 权重 → 静置
+    · `.server_running` **没 了**   → 干净 退 的 (SIGTERM) → 不用 静置
+    """
+    try:
+        with open(_server_running_path(), "w") as f:
+            f.write("%.3f\n" % time.time())
+        return True
+    except Exception:
+        return False
+
+
+def clear_server_running():
+    """服务 干净 退出 了 —— 清 标记."""
+    try:
+        p = _server_running_path()
+        if os.path.exists(p):
+            os.replace(p, p + ".old")
+    except Exception:
+        pass
+
+
+def server_was_killed():
+    """上 一个 实例 是不是 死 得 不 干净 (True = 被 杀 / 崩 了)."""
+    try:
+        return os.path.exists(_server_running_path())
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------- 跨进程 GPU 锁
 #
 # 用户 的 要求 (2026-11-28): "我一直要求的都是串行".
@@ -136,6 +294,15 @@ class StallWatchdog:
                         except Exception as e:
                             print("[watchdog] 回调 失败: %r" % e, flush=True)
                     else:
+                        # ⚠ 杀 之前 **先 记 一笔** —— 被 杀 会 让 249 的 IOGPU 驱动 进入
+                        #   "挂死" 状态: 下 一 个 进程 装 40G+ 权重 时 会 死 等
+                        #   (GPU 0%, mx.eval() 等 不 到 完成 信号), 要 **静置 十几 分钟**
+                        #   驱动 才 回收 得 回来. 这个 标记 让 服务 知道 "刚 被 杀 过",
+                        #   出片 前 先 等 一 等, 别 再 撞 上 同一个 坑.
+                        try:
+                            mark_crash("watchdog")
+                        except Exception:
+                            pass
                         os._exit(3)
 
         self._th = threading.Thread(target=_run, daemon=True)
