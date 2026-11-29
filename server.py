@@ -65,7 +65,15 @@ ENGINE_CONFLICT = {"video": ("image",), "image": ("video",), "llm": ("video", "i
 # 现在 每 一 片 前 都 体检: 可用 内存 不够 / 压缩器 太 胖 → 先 等 它 缓, 等 不 来 就 明确 拒绝.
 COMPRESSOR_LIMIT_GIB = float(os.environ.get("MLX_COMPRESSOR_LIMIT_GIB", "24"))  # 压缩器 超过 这 个 就 别 再 硬 跑
 VIDEO_RUN_MIN_GIB    = float(os.environ.get("MLX_VIDEO_RUN_MIN_GIB", "8"))     # 跑 一 片 时 系统 至少 还要 有 的 可用 内存
-VIDEO_COOLDOWN_S     = float(os.environ.get("MLX_VIDEO_COOLDOWN_S", "30"))      # 两 片 之间 的 冷却 (秒)
+VIDEO_COOLDOWN_S     = float(os.environ.get("MLX_VIDEO_COOLDOWN_S", "180"))     # 两 片 之间 的 冷却 (秒)
+#   ⚠️ 180, 不是 30 —— 实测 (249, 2026-11-29):
+#     冷 机 第 1 条 (4 步 832x480) = 46 秒;  紧接 第 2 条 = 77 秒 (慢 1.7 倍);
+#     冷却 180 秒 后 再 来 一 条 = 57 秒 (回到 基线).
+#     同一 canvas / 同一 行数 的 1344x768 也 一样: 一次 52 秒/步, 另一次 217 秒/步,
+#     跑 完 自己 恢复 —— **不是** 驱动 坏了 / 内存 不够 / 散热 告警
+#     (recoveryCount=0, pmset -g therm 无 记录, 压缩器 0.9G), 是 **GPU 持续 满载**
+#     时 平台 的 降功耗 行为. 所以 批量 出片 必须 留 冷却 —— 服务端 兜底,
+#     谁 调 /v1/video/generations 都 一样.
 VIDEO_MEM_WAIT_MAX   = float(os.environ.get("MLX_VIDEO_MEM_WAIT_MAX", "600"))  # 内存 不够 时 最 多 等 多久 (秒)
 # 单片 打包 行数 上限 —— 内存 峰值 ∝ 行数 (激活 是 行数 × 隐层 宽).
 # 超 了 就 自动 拆 成 几个 窗口 串 起来 (chain), 每 个 窗口 峰值 有界.
@@ -76,9 +84,13 @@ VIDEO_MAX_ROWS       = float(os.environ.get("MLX_VIDEO_MAX_ROWS", "28000"))
 # 帧 边 出 边 落盘 → 长片 (20 分钟 = 180 个 窗口) 的 内存 峰值 == 一 条 5 秒片.
 VIDEO_MAX_WINDOWS   = int(os.environ.get("MLX_VIDEO_MAX_WINDOWS", "240"))
 # GPU 连续 多少 秒 "一点 都 不 动" 就 判定 驱动 死等 —— 自杀 重启 (别 让 机器 卡 死).
-# ⚠ 300 秒, 不是 120: 正常 的 一步 最慢 实测 165 秒 (热 的 机器), 120 秒 会 把
-#   活得好好的 慢 步 也 当 成 卡死.
-VIDEO_STALL_S       = float(os.environ.get("MLX_VIDEO_STALL_S", "300"))
+# ⚠ 600 秒, 不是 120 也不是 300:
+#   · 120 秒 会 把 活得好好的 慢 步 当 成 卡死 (正常 的 一步 最慢 实测 165 秒);
+#   · 300 秒 也 会 误杀 —— 持续 满载 降功耗 时 **一步** 实测 到过 217 秒, 大 行数 更 慢,
+#     300 秒 门槛 会 把 一个 正在 好好 出 的 片子 杀掉 (249 上 误杀 过 2 次:
+#     err.log / out.log 行 8868 / 9088) —— 杀掉 白 丢 一片 的 算力, 还 把 服务 重启,
+#     下 一 条 从头 再 来 (更 慢).
+VIDEO_STALL_S       = float(os.environ.get("MLX_VIDEO_STALL_S", "600"))
 
 # 路由 -> 会 用 到 的 引擎. 请求 进行 中 的 引擎 不能 被 置闲 卸载 (否则 会 跑到 一半 被 卸).
 PATH_KINDS = {
@@ -1071,9 +1083,14 @@ class Srv:
         之前 是 「出完 立刻 接 下一 片」, 队列 一 长 就 把 压缩器 顶 到 40G+,
         最后 watchdogd 饿 死 → 内核 panic (2026-11-28 那 次 就是 这 样 断 的).
         """
+        # ⚠️ 必须 睡 满 —— 以前 是 `time.sleep(min(rem, 120))`, 冷却 设 成 180 秒 时
+        # 实际 只 睡 120 秒, 剩下 60 秒 被 吃掉 了 (等于 悄悄 打了 个 折).
+        # 冷却 不 够 → GPU 持续 满载 → 平台 降功耗 → 每步 慢 3~4 倍 (见 VIDEO_COOLDOWN_S).
         rem = self._video_cooldown_until - time.time()
         if rem > 0:
-            time.sleep(min(rem, 120))
+            rem=min(rem,VIDEO_WAIT_MAX)
+            print("[video] 冷却 %.0f 秒 (GPU 降功耗 要 恢复)" % rem,file=sys.stderr,flush=True)
+            time.sleep(rem)
 
     def _video_mem_guard(self):
         """每 一 片 前 的 内存 体检 —— 不 只是 「引擎 装 没装」.

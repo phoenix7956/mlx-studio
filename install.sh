@@ -519,6 +519,11 @@ ENVF="$RUNTIME/env.sh"
   # ~/.ours/bin (install 放 的). 两个 都 加进 PATH, 免得 抽帧/预览 静默 失败.
   echo "export PATH=\"/opt/homebrew/bin:$OURS/bin:/usr/local/bin:\$PATH\""
   echo "export MLX_NODE_ROLE=local"
+  # 出片 冷却 (秒) —— GPU 持续 满载 时 平台 会 降功耗, 紧挨着 出片 每步 会 慢 3~4 倍
+  # (实测 249: 46 秒 -> 77 秒 -> 冷却 180 秒 后 回 57 秒). 服务端 兜底, 谁 调 都 一样.
+  echo "export MLX_VIDEO_COOLDOWN_S=\${MLX_VIDEO_COOLDOWN_S:-180}"
+  # 看门狗 门槛 (秒) —— 一步 最慢 实测 217 秒, 300 秒 会 误杀 正在 出 的 片子.
+  echo "export MLX_VIDEO_STALL_S=\${MLX_VIDEO_STALL_S:-600}"
   # 一 首 歌 最长 多少 秒 (引擎 硬 上限) —— 128G 机器 给 到 480
   echo "export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}"
 } > "$ENVF"
