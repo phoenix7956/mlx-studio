@@ -75,11 +75,15 @@ VIDEO_COOLDOWN_S     = float(os.environ.get("MLX_VIDEO_COOLDOWN_S", "180"))     
 #     时 平台 的 降功耗 行为. 所以 批量 出片 必须 留 冷却 —— 服务端 兜底,
 #     谁 调 /v1/video/generations 都 一样.
 VIDEO_MEM_WAIT_MAX   = float(os.environ.get("MLX_VIDEO_MEM_WAIT_MAX", "600"))  # 内存 不够 时 最 多 等 多久 (秒)
-# 单片 打包 行数 上限 —— 内存 峰值 ∝ 行数 (激活 是 行数 × 隐层 宽).
+# 单个 窗口 的 打包 行数 上限 —— 内存 峰值 ∝ 行数 (激活 是 行数 × 隐层 宽).
 # 超 了 就 自动 拆 成 几个 窗口 串 起来 (chain), 每 个 窗口 峰值 有界.
-# 实测 (249, 96G): 2.5 万行 → 28 秒/步 (稳); 6.5 万行 → 422→802 秒/步 (把 系统 推进 压缩器,
-# 而且 回 不 来 —— 后面 每 一 条 都 慢). 4.8 万行 是 留 足 余量 的 折中.
-VIDEO_MAX_ROWS       = float(os.environ.get("MLX_VIDEO_MAX_ROWS", "28000"))
+# ⚠ 2026-11-29 (249, 96G) 重新 标定 —— **1.3 万行**, 不是 2.8 万:
+#   12,234 行 (1344x768, 39 帧) → 24~26 秒/步 ✅ 稳;
+#   22,428 行 (73 帧)          → 95 秒/步, 第 3 步 直接 死等 ❌ (GPU 0%, 驱动 不 再 回 完成 信号).
+#   原因: 模型 常驻 49.2G + 缓存 8~12G 已经 吃掉 GPU 建议 工作集 (78G) 的 大头,
+#   激活 再 涨 就 把 驱动 顶 过 78G 的 线 → 分配 卡死 → 死等.
+#   所以 **每个 窗口 ≤ 1.3 万行** 是 这 台 机 的 命门, 长片 靠 拆 窗口 (串行) 出.
+VIDEO_MAX_ROWS       = float(os.environ.get("MLX_VIDEO_MAX_ROWS", "13500"))
 # 一 条 请求 最多 拆 成 几个 窗口 (chain). 窗口 是 **串行** 的, 每 个 窗口 内存 峰值 有界,
 # 帧 边 出 边 落盘 → 长片 (20 分钟 = 180 个 窗口) 的 内存 峰值 == 一 条 5 秒片.
 VIDEO_MAX_WINDOWS   = int(os.environ.get("MLX_VIDEO_MAX_WINDOWS", "240"))
@@ -571,8 +575,11 @@ class Srv:
         # 激活 顶 出 去, macOS 只能 压缩 → 每 步 从 28 秒 变 120 秒, 而且 系统 回 不 来.
         # 所以 超 了 行数 上限 就 自动 拆 成 几个 窗口 串 起来: 长片 一样 出,
         # 只是 每 个 窗口 的 峰值 有界 —— 这 就是 「20 分钟 的 长片」 的 答案.
-        n_auto=self._video_auto_windows(sec,int(w_) if w_ else 1344,int(h_) if h_ else 768)
-        if n_auto>windows:
+        _w=int(w_) if w_ else 1344
+        _h=int(h_) if h_ else 768
+        plan=self._video_window_plan(sec,_w,_h,windows)
+        n_auto=len(plan)
+        if n_auto>1:
             if n_auto>VIDEO_MAX_WINDOWS:
                 print("[video] 这 条 太长 (要 %d 个 窗口, 最多 %d) —— 请 分段 出"
                       % (n_auto,VIDEO_MAX_WINDOWS),file=sys.stderr,flush=True)
@@ -580,10 +587,10 @@ class Srv:
                     "这条片子太长: 打包需要 %d 个窗口 (上限 %d)。请拆成几段分别出片。"
                     % (n_auto,VIDEO_MAX_WINDOWS))
             windows=n_auto
-            print("[video] 行数 超限 → 自动 拆 成 %d 个 窗口 (每 个 ≤ %.0f 行)"
-                  % (windows,VIDEO_MAX_ROWS),file=sys.stderr,flush=True)
+            print("[video] 行数 超限 → 自动 拆 成 %d 个 窗口 (每 个 ≤ %.0f 帧 / %.0f 行)"
+                  % (windows,max(plan),VIDEO_MAX_ROWS),file=sys.stderr,flush=True)
         if windows==1:
-            return eng.generate(prompt,sec,steps,seed,
+            return eng.generate(prompt,plan[0]/24.0,steps,seed,
                                 height=int(h_) if h_ else None,
                                 width=int(w_) if w_ else None,
                                 images=kf_imgs or None,
@@ -602,13 +609,13 @@ class Srv:
         # 直接 把 机器 顶 爆. 现在 每个 窗口 出 完 立刻 喂 给 ffmpeg, 内存 峰值
         # 跟 出 一 条 5 秒片 一样.
         writer=None
-        for wi in range(windows):
+        for wi,fr in enumerate(plan):
             # 窗口 多了 就 用 最后 一 条 兜底 (跟 ComfyUI Continuum 一样: 不足 的 补 尾条)
             if chain_prompts:
                 wp = chain_prompts[wi] if wi < len(chain_prompts) else chain_prompts[-1]
             else:
                 wp = prompt
-            r=eng.generate(wp,per,steps,seed+wi*1000,
+            r=eng.generate(wp,fr/24.0,steps,seed+wi*1000,
                            height=int(h_) if h_ else None,
                            width=int(w_) if w_ else None,
                            images=cur or None,
@@ -690,11 +697,83 @@ class Srv:
             rows=lat*rpf+audio_latent_num_frames(frames)*AUDIO_CHANNELS
             if rows<=VIDEO_MAX_ROWS:
                 return 1
-            import math
-            return int(math.ceil(rows/VIDEO_MAX_ROWS))
+            return len(self._video_window_plan(sec,w,h))
         except Exception as e:
             print("[video] 行数 估算 失败 (%s) —— 不 拆 窗口" % e,file=sys.stderr,flush=True)
             return 1
+
+    def _video_window_plan(self,sec,w,h,parts=1):
+        """算 出 每个 窗口 的 **帧数** 列表.
+
+        三个 约束:
+          1. 每个 窗口 的 帧数 落在 17n+5 网格 上 (VAE 时间分块 的 要求) —— 5, 22, 39, 56 ...
+          2. 每个 窗口 的 **行数** 不 超 预算 (VIDEO_MAX_ROWS) —— 能不能 跑 的 命门.
+             (249 实测: 12,234 行 = 24~26 秒/步 ✅ ; 22,428 行 = 95 秒/步 然后 死等 ❌)
+          3. 总帧数 尽量 接近 原来 的 总帧数 (时长 不 变).
+             数学 上 N 个 网格 合法 的 窗口, 总帧数 ≡ 5N (mod 17) —— 精确 还原 不 可能,
+             只能 取 最接近 的 (差 几 帧 = 差 0.1 秒).
+        """
+        from minimax_h3_mlx.packing import (FPS, align_num_frames, FRAMES_PER_CHUNK,
+                                             LATENTS_PER_CHUNK)
+        # 用户 要 的 链式 窗口 数 > 1 → 先 按 时长 平均 分, 每 一 段 再 各自 按 预算 拆.
+        # (网格 上 的 帧数 拆 不 开 —— 17a+5 + 17b+5 ≠ 17k+5 —— 所以 只能 从 时长 下手.)
+        if int(parts)>1:
+            out=[]
+            for _ in range(int(parts)):
+                out.extend(self._video_window_plan(float(sec)/int(parts),w,h,1))
+            return out
+        total=align_num_frames(max(1,int(round(float(sec)*FPS))))
+        # —— 一个 窗口 最多 多少 帧 (由 行数 预算 反推) ——
+        max_frames=39
+        try:
+            eng=self.engines.get("video")
+            if getattr(eng,"pipe",None) is not None:
+                ratio=getattr(eng,"_spatial_ratio",16)
+                _,ph,pw=getattr(eng,"_patch",(1,2,2))
+                rpf=((h//ratio)//ph)*((w//ratio)//pw)
+                if rpf>0:
+                    # 预算 里 留 出 一个 关键帧 条件 的 行数 (rpf) —— 链式 窗口 带 上一 段 的 末帧
+                    lat_cap=int((VIDEO_MAX_ROWS-rpf)/float(rpf))
+                    # 合法 的 latent 帧数 = 2+5k (帧数 = 17k+5) —— k 就 是 17 帧 的 个数
+                    k=int((lat_cap-2)//5)
+                    max_frames=FRAMES_PER_CHUNK*max(0,k)+LATENTS_PER_CHUNK
+                    if max_frames<FRAMES_PER_CHUNK+LATENTS_PER_CHUNK:
+                        max_frames=FRAMES_PER_CHUNK+LATENTS_PER_CHUNK
+        except Exception:
+            pass
+        room=max(0,(max_frames-LATENTS_PER_CHUNK)//FRAMES_PER_CHUNK)
+        if room<1:
+            return [total]
+        # 每个 窗口 至少 22 帧 (≈0.9 秒) —— 太 碎 的 窗口 没有 意义 (开销 大、还 难看)
+        min_extra=1 if room>=1 else 0
+        best=None
+        for n in range(1,VIDEO_MAX_WINDOWS+1):
+            base=n*LATENTS_PER_CHUNK
+            lo=n*min_extra                     # 每个 窗口 至少 min_extra 个 17 帧
+            hi=n*room
+            if lo>hi:
+                break
+            # s = base + 17m, m ∈ [lo, hi]; 取 最 接近 total 的
+            m=int(round((float(total)-base)/FRAMES_PER_CHUNK))
+            for mm in (m,m-1,m+1):
+                if lo<=mm<=hi:
+                    s=base+FRAMES_PER_CHUNK*mm
+                    d=abs(s-total)
+                    if best is None or d<best[0]:
+                        best=(d,n,mm)
+            if best is not None and best[0]==0:
+                break
+        if best is None:
+            return [total]
+        _,n,m=best
+        # 把 m 个 "17 帧" 尽量 均摊 给 各 个 窗口 (每 个 ≤ max_frames, ≥ 最小 值)
+        q,r=divmod(m,n)
+        extra=[q]*n
+        for i in range(r):
+            extra[i]+=1
+        for i in range(n):
+            extra[i]=max(min_extra,min(room,extra[i]))
+        return [LATENTS_PER_CHUNK+FRAMES_PER_CHUNK*extra[i] for i in range(n)]
     def _do_video(self,q,done=None):
         sid=q.get("session",[None])[0]
         hold=sid is not None and self.session_active(sid)

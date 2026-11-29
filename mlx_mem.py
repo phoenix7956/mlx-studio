@@ -738,8 +738,15 @@ def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
         # 不 钉 的 话, 一 旦 内存 紧, 权重 被 压缩 → GPU 每次 读 都 要 CPU 解压
         # (28 秒/步 → 120 秒/步), 压 太狠 直接 死等.
         wired = float(os.environ.get("MLX_WIRED_LIMIT_GIB", "0"))
-        if wired > 0 and hasattr(mx.metal, "set_wired_limit"):
-            mx.metal.set_wired_limit(int(wired * 1073741824))
+        if wired > 0:
+            # ⚠ 别 把 这个 设 太 小: 权重 常驻 49.2G, 钉 52G 的话 激活 只 剩 ~3G,
+            #   再 多 要 一点 显存 就 **卡 死** (GPU 0%, 分配 等 不 到) —— 这 就是
+            #   "22,428 行 死等、12,234 行 正常" 的 真正 原因 之一.
+            #   钉 的 作用 只是 "别 让 macOS 压缩 权重", 给 到 GPU 工作集 的 线 以下 就 够.
+            if hasattr(mx, "set_wired_limit"):
+                mx.set_wired_limit(int(wired * 1073741824))
+            elif hasattr(mx.metal, "set_wired_limit"):
+                mx.metal.set_wired_limit(int(wired * 1073741824))
             out["wired_limit_gib"] = wired
         out["applied"] = True
         out["mlx_limit_gib"] = round(_gib(mx.get_memory_limit()), 1)
