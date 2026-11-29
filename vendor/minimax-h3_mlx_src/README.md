@@ -29,11 +29,28 @@ Attention is full self-attention over that sequence — no cross-attention, no p
 weights. Modality-specific behaviour comes only from the two input patch projections, a per-row
 AdaLN modality tag, and the two output heads.
 
-### The two checkpoints are the same weights
+### The two checkpoints share an architecture, not the weights
 
-`FL2VA/` and `Ref2VA/` are **byte-identical except for `model_index.json`** — all 80 weight and
-code files share LFS hashes. The 288 GB repository is 144 GB of unique weights published twice;
-only the pipeline metadata (`partition`, `tasks`) differs. One conversion covers both tasks.
+`FL2VA/` and `Ref2VA/` ship the **same architecture** — identical `config.json`, identical tensor
+names, shapes, dtypes and byte offsets across all 54 tensors in every shard — but **different
+weight values**. Every one of the 13 shards has a distinct sha256 on both Hugging Face and
+ModelScope, and byte-level sampling of the tensor payloads confirms the difference is in the
+weights themselves, not in the safetensors header:
+
+| tensor | `FL2VA/transformer` | `Ref2VA/transformer` |
+|---|---|---|
+| `video_patch_proj.bias[0]` | 0.059785 | 0.061201 |
+| `time_embedder.proj_in.weight[0]` | 0.002490 | 0.000522 |
+| `blocks.0.adaln_proj.linear.bias[0]` | 0.240677 | 0.240662 |
+
+The two differ by roughly 1% in magnitude — two separately fine-tuned checkpoints on one
+architecture, not one checkpoint published twice. The top-level `transformer/` and
+`transformer_ref/` directories are the same pair in diffusers layout: `FL2VA/transformer`
+matches `transformer/`, `Ref2VA/transformer` matches `transformer_ref/`.
+
+The 288 GB repository is therefore not 144 GB of weights published twice. Only the pipeline
+metadata (`partition`, `tasks`) differs between the two partition directories — but the weights
+behind them do not.
 
 ### AdaLN precompute: 13B of the 33B need not be resident
 
