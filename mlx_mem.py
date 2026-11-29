@@ -102,6 +102,41 @@ def driver_settle_s(default=900):
         return float(default)
 
 
+def driver_healthy(timeout=150):
+    """驱动 还 健 不 健康 —— 用 **独立 进程** 的 探针 实测.
+
+    返回 (ok, detail).
+
+    ⚠ 2026-11-29 (249): 这个 探针 推翻 了 "杀完 要 静置 十几 分钟" 的 旧结论 ——
+      kill 完 **立刻** 探, 20G 分配 + 28 TFLOPS matmul 都 正常. 所以 现在
+      静置 闸 不 再 盲等, 而是 **每 20 秒 探 一次, 一 好 就 开工**.
+
+    探针 在 **另 一个 进程** 里 跑: 服务 自己 的 MLX context 可能 半 死, 但
+    驱动 是 全机 共享 的 —— 要 问 的 是 "驱动 本身 还 能不能 干活".
+    """
+    import subprocess
+    import sys as _sys
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_server")
+    cands = [os.path.join(home, "mlx_probe.py"),
+             os.path.join(os.path.dirname(os.path.abspath(__file__)), "mlx_probe.py")]
+    probe = None
+    for c in cands:
+        if os.path.exists(c):
+            probe = c
+            break
+    if probe is None:
+        return True, "没有 探针 文件 —— 不 拦 (跳过 检查)"
+    try:
+        p = subprocess.run([_sys.executable, probe], capture_output=True, text=True,
+                           timeout=float(timeout))
+    except Exception as e:
+        return False, "探针 跑 不 起来: %r" % (e,)
+    out = ((p.stdout or "") + (p.stderr or "")).strip()
+    ok = "PROBE_OK" in out
+    last = out.splitlines()[-1] if out else "(没 输出)"
+    return ok, last
+
+
 GPU_LOADED_FILE = ".gpu_loaded"
 SERVER_RUNNING_FILE = ".server_running"
 

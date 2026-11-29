@@ -440,11 +440,23 @@ class Srv:
         if now>=until:
             return
         wait=int(until-now)
-        print("[video] 驱动 刚 被 杀 过 —— 静置 %d 秒 再 出片 "
-              "(249: 被 杀 会 让 IOGPU 挂死, 大 显存 装 不 下 就 死 等)"%wait,
+        print("[video] 上次 被 杀 过 —— 先 探 驱动 健康 (原来 是 盲等 %d 秒)"%wait,
               file=sys.stderr,flush=True)
         while time.time()<until:
-            time.sleep(min(15.0,max(0.0,until-time.time())))
+            try:
+                ok,detail=mlx_mem.driver_healthy()
+            except Exception as e:
+                ok,detail=False,"探针 出错: %r"%(e,)
+            print("[video] 驱动 探针: %s"%(detail or "?"),file=sys.stderr,flush=True)
+            if ok:
+                self.driver_settle_until=0.0
+                try:
+                    mlx_mem.clear_crash(); mlx_mem.clear_gpu_loaded()
+                except Exception:
+                    pass
+                print("[video] 驱动 正常 —— 开始 出片",file=sys.stderr,flush=True)
+                return
+            time.sleep(20)
         print("[video] 静置 完, 开始 出片",file=sys.stderr,flush=True)
     def models_resp(self):
         """给 api_full 用: 模型 清单 (catalog + --model-dir 扫描 + 在位 状态)."""
@@ -614,12 +626,20 @@ class Srv:
                 wp = chain_prompts[wi] if wi < len(chain_prompts) else chain_prompts[-1]
             else:
                 wp = prompt
+            print("[video] %s 窗口 %d/%d 开始 (%d 帧%s)"
+                  % (time.strftime("%H:%M:%S"), wi+1, len(plan), fr,
+                     ", 首帧续接" if cur else ", 纯文本"),
+                  file=sys.stderr, flush=True)
+            _tw=time.time()
             r=eng.generate(wp,fr/24.0,steps,seed+wi*1000,
                            height=int(h_) if h_ else None,
                            width=int(w_) if w_ else None,
                            images=cur or None,
                            keyframe_anchors=cur_anchors,
                            ref_images=ref_imgs or None)
+            print("[video] %s 窗口 %d/%d 出完 (用了 %.1f 秒)"
+                  % (time.strftime("%H:%M:%S"), wi+1, len(plan), time.time()-_tw),
+                  file=sys.stderr, flush=True)
             if writer is None and out_path and wi==0:
                 # 第 一 个 窗口 出 完 才 起 ffmpeg —— 因为 要 知道 真实 的 fps / 画布 大小
                 try:
@@ -643,6 +663,15 @@ class Srv:
                 from PIL import Image
                 cur=[Image.fromarray(np.ascontiguousarray(r.video[-1]))]
                 cur_anchors=("first",)
+            # —— 窗口 之间 把 缓存 还 回 去 ——
+            # 一个 5 秒 片 现在 拆 成 4 个 窗口 串 行 出; 每个 窗口 的 激活 都不 小,
+            # 缓存 顶 满 之后 MLX 会 在 eval **内部** 批量 dealloc → IOGPU 的 finalize
+            # ioctl 卡死 (249 实测: 第 3 个 窗口 就 死等, GPU 占用 67.26G / MLX 上限 67.8G).
+            # 窗口 结束 (GPU 已 排空) 之后 把 缓存 当场 还掉 → 下 一个 窗口 从 干净 状态 开始.
+            try:
+                mlx_mem.trim("窗口之间")
+            except Exception:
+                pass
         if writer is not None:
             try:
                 writer.close()
@@ -826,7 +855,22 @@ class Srv:
             try:
                 _ve=self.engines.get("video")
                 if _ve is not None and _wd is not None:
-                    _ve.on_step_done=(lambda i,dt: _wd.note_progress())
+                    # ⚠ 2026-11-29: 每个 去噪 步 都 打 一 行 (时刻 + 耗时 + 显存) ——
+                    #   死等 (GPU 0% / mx.eval 不返回) 的时候, 光看 "实测" 那 行
+                    #   什么 也 看 不 出来 (它 只 在 成功 时 打). 这 行 日志 能 告诉
+                    #   我们 卡 在 哪 个 窗口 的 哪 一 步, 显存 涨 到 哪 了.
+                    def _step_cb(i, dt, _wd=_wd):
+                        _wd.note_progress()
+                        try:
+                            import mlx.core as _mx
+                            _act=_mx.get_active_memory()/1073741824.0
+                            _peak=_mx.get_peak_memory()/1073741824.0
+                        except Exception:
+                            _act=-1.0; _peak=-1.0
+                        print("[video] %s 去噪 步 %d 用时 %.1f 秒 (MLX 活跃 %.1fG / 峰值 %.1fG)"
+                              % (time.strftime("%H:%M:%S"), i, dt, _act, _peak),
+                              file=sys.stderr, flush=True)
+                    _ve.on_step_done=_step_cb
             except Exception:
                 pass
             t0=time.time()
@@ -3352,7 +3396,14 @@ def main():
     # MLX 内存 上限 —— 默认 是 "物理内存" (97.9G), 等于 告诉 MLX "随便 用":
     # 它 就 会 一路 顶 到 macOS 开始 压缩 才 停, 于是 每 步 从 28 秒 变 120 秒.
     # 改 成 物理 - 余量, MLX 就 自己 把 缓存 吐 回 去 (而不是 让 系统 去 压缩).
-    _lim=mlx_mem.apply_limits(reserve_gib=max(a.os_reserve_gib,10))
+    # MLX 内存 上限 —— reserve = 给 系统 留 的 余量 (也 = 激活 的 空间).
+    # ⚠ 2026-11-29: 之前 用 max(os_reserve, 10) → 上限 只有 68G. 模型 常驻 49.2G +
+    #   缓存 12G 就 61.2G, 激活 再 来 6~12G 就 **顶 到 上限** → MLX 被迫 在 eval 内部
+    #   批量 dealloc → IOGPU 死等 (249 实测: 第 3 个 窗口 69→109→136 秒/步 然后 卡死,
+    #   当时 GPU 占用 67.26G / 上限 67.8G). 现在 余量 4G → 上限 74G (GPU 建议 78G),
+    #   加上 窗口 之间 trim 缓存 → 激活 有 地方 放, 不 会 顶 到 上限.
+    _res=float(os.environ.get("MLX_OS_RESERVE_GIB") or max(a.os_reserve_gib,4))
+    _lim=mlx_mem.apply_limits(reserve_gib=_res)
     # 资料库: 后台 扫 一次 产物 目录 (补 回 重启 前 生成 的 卡片) —— 不 阻塞 启动
     try: srv.start_library_scan()
     except Exception: pass
