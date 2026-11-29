@@ -14,6 +14,7 @@ the 13B of `adaln_proj` is then dropped — see :mod:`minimax_h3_mlx.adaln`.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,22 @@ from .packing import (
     unpatchify_video_tokens,
     video_latent_num_frames,
 )
+
+# —— 每 个 去噪 步 之间 的 让步 (秒) ——
+# GPU **持续 满载** 时, 平台 会 降 功耗 (boost 时钟 掉 下去) —— 现象:
+# 同 一 条 片子, 同一 个 行数, 前 几 步 26 秒/步, 跑 到 第 4 步 变 40 秒/步.
+# 实测 (249, 2026-11-29, 1344x768 39 帧 12234 行):
+#     26.4 / 25.6 / 26.0 / 29.2 / 40.4 / 39.6 秒
+# 不是 驱动 坏了 (recoveryCount=0), 不是 内存 不够 (压缩器 0.8G, 可用 63G),
+# 不是 热 告警 (pmset -g therm 无 记录) —— 就是 **持续 满载**.
+# ⚠️ 试过 **每 步 之间 歇 15 秒** —— **没用, 还 更慢**, 所以 默认 关 (0):
+#   同一 条 片子 (1344x768 39 帧 12234 行, 249):
+#     不歇: 26.4 / 25.6 / 26.0 / 29.2 / 40.4 / 39.6 秒/步   (总 242 秒)
+#     歇 15 秒: 41.4 / 40.3 / 40.3 …                       (总 ~340 秒)
+#   歇 一会儿 **拉 不 回** 频率, 只是 每步 多 花 15 秒. 开关 留着, 以后 想 再 试 就 改 env.
+#
+# 真正 有用 的 是 **两片 之间 的 冷却** (server.py 的 VIDEO_COOLDOWN_S, 默认 180 秒).
+STEP_GAP_S = float(os.environ.get("MLX_H3_STEP_GAP_S", "0"))
 from .scheduler import MiniMaxH3Scheduler
 
 
@@ -401,6 +418,13 @@ class MiniMaxH3Pipeline:
                 eta = mean * (len(video_sched.timesteps) - done)
                 print(f"  step {done}/{len(video_sched.timesteps)}  "
                       f"{step_times[-1]:.1f}s  eta {eta / 60:.1f} min", flush=True)
+            # —— 每 步 之间 让 GPU 歇 一会儿 (默认 关) ——
+            # 持续 满载 → 平台 降 功耗 → 后 面 的 步 慢 1.5 倍 (见 STEP_GAP_S 的 说明).
+            # 最后 一 步 后面 不歇 (后面 是 VAE 解码, 已经 不 是 满载 了).
+            if STEP_GAP_S > 0 and i + 1 < len(video_sched.timesteps):
+                if verbose:
+                    print(f"  … 歇 {STEP_GAP_S:.0f} 秒 (让 GPU 拉 回 频率)", flush=True)
+                time.sleep(STEP_GAP_S)
 
         # 7. Decode both modalities.
         if self.restore_vae is not None:
