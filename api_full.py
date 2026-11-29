@@ -1636,7 +1636,9 @@ def _size_wh(size, lo=256, hi=4096, align=16, model_hi=None):
 
     model_hi: 该 模型 本身 支持 的 最大 边长 (catalog 的 max_size) ——
     大 于 它 就 拒. **按 模型 给上限**, 不是 一刀切:
-    MOSS-Image-SFT / Z-Image-Turbo 能 出 3072x3072 (实测 通, 各 ~9-10 分钟),
+    MOSS-Image-SFT 原生 能 出 3072x3072 (11-19 在 M5 Ultra 上 实测 出 过);
+    Z-Image-Turbo 只 到 2048 —— 给 3072 会 跑 出 完全 不 能 看 的 图
+    (2026-11-29 实测: 边缘 糊 + 满屏 编织纹 噪点), 所以 上限 写 2048;
     Krea-2 的 引擎 硬 拒 >2048 (只 到 2048 一边).
 
     hi 是 **全局 天花板** (4096), 真正 的 上限 = min(hi, model_hi).

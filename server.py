@@ -65,15 +65,18 @@ ENGINE_CONFLICT = {"video": ("image",), "image": ("video",), "llm": ("video", "i
 # 现在 每 一 片 前 都 体检: 可用 内存 不够 / 压缩器 太 胖 → 先 等 它 缓, 等 不 来 就 明确 拒绝.
 COMPRESSOR_LIMIT_GIB = float(os.environ.get("MLX_COMPRESSOR_LIMIT_GIB", "24"))  # 压缩器 超过 这 个 就 别 再 硬 跑
 VIDEO_RUN_MIN_GIB    = float(os.environ.get("MLX_VIDEO_RUN_MIN_GIB", "8"))     # 跑 一 片 时 系统 至少 还要 有 的 可用 内存
-VIDEO_COOLDOWN_S     = float(os.environ.get("MLX_VIDEO_COOLDOWN_S", "180"))     # 两 片 之间 的 冷却 (秒)
-#   ⚠️ 180, 不是 30 —— 实测 (249, 2026-11-29):
-#     冷 机 第 1 条 (4 步 832x480) = 46 秒;  紧接 第 2 条 = 77 秒 (慢 1.7 倍);
-#     冷却 180 秒 后 再 来 一 条 = 57 秒 (回到 基线).
-#     同一 canvas / 同一 行数 的 1344x768 也 一样: 一次 52 秒/步, 另一次 217 秒/步,
-#     跑 完 自己 恢复 —— **不是** 驱动 坏了 / 内存 不够 / 散热 告警
-#     (recoveryCount=0, pmset -g therm 无 记录, 压缩器 0.9G), 是 **GPU 持续 满载**
-#     时 平台 的 降功耗 行为. 所以 批量 出片 必须 留 冷却 —— 服务端 兜底,
-#     谁 调 /v1/video/generations 都 一样.
+VIDEO_COOLDOWN_S     = float(os.environ.get("MLX_VIDEO_COOLDOWN_S", "30"))      # 两 片 之间 的 冷却 (秒)
+#   ⚠️ 30, **不是 180** —— 这 是 一次 踩坑 的 回滚 (2026-11-29):
+#     我 曾经 把 30 拉到 180, 理由 是 "GPU 持续 满载 会 降 功耗, 批量 出片 要 留 冷却".
+#     那 个 理由 是 **误判** —— 真实 数据 (249, 11-27 夜 ~ 11-28 凌晨, 53 镜 连轴):
+#       冷却 30 秒 时, 连续 出片 近 3 小时, 每 步 0.002 秒/行 (3.5~3.9 秒/帧),
+#       零 次 冷却 记录, **全程 无 任何 衰减**;
+#       冷却 180 秒 时, 每 镜 插 一 次 180 秒 冷启动, GPU 反复 启停,
+#       每 步 从 31 秒 掉 到 200 秒 (只剩 1/6), 而且 越 跑 越 慢.
+#     所以 "降功耗" 是 **冷却 本身 造出来 的**, 不是 机器 的 问题.
+#     批量 出片 要 的 是 **连续 满载**, 不是 休息 —— 休息 是 拖 慢 它 的 元凶.
+#   真 出问题 的 那 次 (11-28 内核 panic, 压缩器 顶 到 40G+) 是 靠 内存 护栏
+#   (VIDEO_RUN_MIN_GIB / COMPRESSOR_LIMIT_GIB / _video_mem_guard) 解 的, 不是 靠 拉长 冷却.
 VIDEO_MEM_WAIT_MAX   = float(os.environ.get("MLX_VIDEO_MEM_WAIT_MAX", "600"))  # 内存 不够 时 最 多 等 多久 (秒)
 # 单个 窗口 的 打包 行数 上限 —— 内存 峰值 ∝ 行数 (激活 是 行数 × 隐层 宽).
 # 超 了 就 自动 拆 成 几个 窗口 串 起来 (chain), 每 个 窗口 峰值 有界.

@@ -39,6 +39,8 @@ _MODELS = {
         ],
         "cls": "z_image",
         "quant": 8,
+        # Z-Image-Turbo 只 到 2048 (给 3072 出 的 图 完全 不能 看)
+        "max_size": 2048,
         # turbo 模型 —— 步数 少 是 特性, 不是 参数
         "default_steps": 9,
         "max_steps": 9,
@@ -53,6 +55,8 @@ _MODELS = {
         ],
         "cls": "moss_image",
         "quant": 8,
+        # MOSS-Image-SFT 原生 支持 到 3072
+        "max_size": 3072,
         "default_steps": 50,
         "max_steps": 50,
         "guidance": 3.0,
@@ -142,6 +146,21 @@ class MFluxImageEngine:
         st = int(steps or 0) or int(spec["default_steps"])
         st = max(1, min(int(spec["max_steps"]), st))
         g = spec.get("guidance")
+        # ---- 边长 上限 (2026-11-29) ----
+        # Z-Image-Turbo 只 到 2048: 给 3072 它 会 跑 出 完全 不 能 看 的 图
+        # (边缘 糊 + 满屏 编织纹 噪点). 这 是 模型 本身 的 训练 分辨率 限制,
+        # 不是 机器 慢 的 问题 —— 所以 这 里 硬 夹 到 2048, 不 去 试.
+        # MOSS-Image-SFT 原生 支持 到 3072, 不 夹.
+        cap = int(spec.get("max_size") or 2048)
+        w, h = int(width), int(height)
+        if max(w, h) > cap:
+            k = cap / float(max(w, h))
+            w = max(256, int(w * k) // 16 * 16)
+            h = max(256, int(h * k) // 16 * 16)
+            print("[image] %s 只 支持 到 %d —— 请求 %dx%d 已 夹 到 %dx%d"
+                  % (self.model_id, cap, int(width), int(height), w, h),
+                  file=sys.stderr, flush=True)
+            width, height = w, h
         img = self.pipe.generate_image(seed=int(seed), prompt=prompt,
                                        num_inference_steps=st,
                                        height=int(height), width=int(width),
