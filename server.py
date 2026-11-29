@@ -596,7 +596,6 @@ class Srv:
                                 images=kf_imgs or None,
                                 keyframe_anchors=tuple(anchors),
                                 ref_images=ref_imgs or None)
-        per=max(1.0,sec/windows)
         vids=[]; auds=[]; sr=None; fps=None
         cur=list(kf_imgs) if kf_imgs else []
         cur_anchors=tuple(anchors)
