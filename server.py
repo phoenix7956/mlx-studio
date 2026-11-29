@@ -801,6 +801,13 @@ class Srv:
         #   VAE 解码 被 误判 成 卡死, 服务 自己 把 自己 杀了 (2026-11-28 实测).
         #   阈值 300 秒: 正常 的 一步 最慢 实测 165 秒.
         _wd=None
+        # ⚠ 静置 闸 必须 在 看门狗 **之前** 跑: 静置 要 等 十几 分钟, 而 看门狗
+        #   的 门槛 是 600 秒 —— 让 它 从 静置 开始 计时 的话, 它 会 以为 驱动 死等
+        #   而 把 服务 杀掉 (2026-11-29 12:58 实测: 静置 829 秒 被 杀, 白 等).
+        try:
+            self._driver_settle_wait()
+        except Exception:
+            pass
         try:
             _wd=mlx_mem.StallWatchdog("出片",stall_s=VIDEO_STALL_S).start()
         except Exception:
@@ -809,7 +816,6 @@ class Srv:
             # 冷却 + 内存 体检 —— 必须 在 锁 内 (顺序 才 算数), 也必须 在 _video_busy=True 之前
             # (这 时 才 能 安全 地 卸载 视频 引擎 自愈). 详见 _video_mem_guard.
             # 驱动 静置 闸 —— 上 次 被 杀 过 的话, 先 等 驱动 回收 显存.
-            self._driver_settle_wait()
             self._video_cooldown()
             self._video_mem_guard()
             self._video_busy=True
@@ -3321,7 +3327,11 @@ def main():
         import atexit
         atexit.register(mlx_mem.clear_server_running)
         def _mlx_bye(signum, frame):
-            try: mlx_mem.clear_server_running()
+            try:
+                # 干净 退出 —— 崩溃 标记 也 一 并 清掉 (不然 下 次 启动 还 要 白 等 15 分钟)
+                mlx_mem.clear_server_running()
+                mlx_mem.clear_crash()
+                mlx_mem.clear_gpu_loaded()
             except Exception: pass
             os._exit(0)
         for _s in (signal.SIGTERM, signal.SIGINT):

@@ -56,8 +56,14 @@ def _crash_path():
 
 
 def mark_crash(tag=""):
-    """记 一笔 "刚刚 被 杀 过" —— 出片 前 要 先 静置."""
+    """记 一笔 "刚刚 被 杀 过" —— 出片 前 要 先 静置.
+
+    ⚠ 只 在 **手里 抓 着 权重** 的 时候 才 记 —— 空手 被 杀 (比如 还在 等 静置)
+    不 会 留下 孤儿 显存, 驱动 回收 得 回来, 不 用 白 等 15 分钟.
+    """
     try:
+        if gpu_loaded_age_s() is None:
+            return False
         with open(_crash_path(), "w") as f:
             f.write("%.3f %s\n" % (time.time(), tag))
         return True
