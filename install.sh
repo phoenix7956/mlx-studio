@@ -491,94 +491,72 @@ done
 [ -n "$H3_ROOT" ] || H3_ROOT="$OURS/models/models/MiniMax--MiniMax-H3/snapshots/master/FL2VA"
 
 ENVF="$RUNTIME/env.sh"
-{
-  echo "# MLX Studio 运行 环境 —— 由 install.sh 生成 (别 手改)"
-  echo "export MLX_STUDIO_HOME=\"$RUNTIME\""
-  echo "export ACE_MLX_ENGINE_DIR=\"$OURS/ace-step-engine\""
-  echo "export ACE_MLX_PYTHON=\"$ACE_PY\""
-  echo "export ACE_MLX_CHECKPOINTS=\"$OURS/models/ace-step-mlx\""
-  echo "export ACE_MLX_SONGS=\"$OURS/ace-songs\""
-  echo "export MM3_PYTHON=\"$PY\""
-  echo "export MM3_MODEL_DIR=\"$OURS/models/MiniMax-Music3-4bit\""
-  echo "export MM3_SONGS=\"$OURS/music3-songs\""
-  [ -d "$OURS/vendor/minimax-h3_mlx_src" ] && echo "export H3M_PORT_DIR=\"$OURS/vendor/minimax-h3_mlx_src\""
-  [ -d "$OURS/vendor/krea2_engine_src" ] && echo "export H3M_KREA_DIR=\"$OURS/vendor/krea2_engine_src\""
-  echo "export H3M_KREA_DIR_W=\"$KREA_W\""
-  echo "export H3M_MLX_ROOT=\"$H3_ROOT\""
-  echo "export H3M_QUANT_DIR=\"$OURS/quant/h3-mlx-4bit\""
-  # 文字塔 量化 权重 —— 优先 4bit (~16G, 代替 bf16 的 51.5G).
-  # 出片 机 96G: DiT 23.5G + 文字塔 48.7G + VAE 9.7G = 82G 常驻, 激活 只 剩 十几 G →
-  # 长批次 会 把 macOS 推进 压缩器 (每 步 从 28 秒 变 120 秒, 且 回 不 来).
-  # 4bit 质量 闸门: rel-L2 0.0141 (阈值 0.02) —— 通过. 量化 工具: tools/quantize_te.py.
-  if [ -d "$OURS/quant/h3-te-4bit" ]; then
-    echo "export H3M_TE_QUANT_DIR=\"$OURS/quant/h3-te-4bit\""
-  elif [ -d "$OURS/quant/h3-te-8bit" ]; then
-    echo "export H3M_TE_QUANT_DIR=\"$OURS/quant/h3-te-8bit\""
-  fi
-  # 真 ffmpeg: 本机 有 Homebrew (/opt/homebrew/bin), 没 brew 的 机器 没有 —— 它 的 在
-  # ~/.ours/bin (install 放 的). 两个 都 加进 PATH, 免得 抽帧/预览 静默 失败.
-  echo "export PATH=\"/opt/homebrew/bin:$OURS/bin:/usr/local/bin:\$PATH\""
-  echo "export MLX_NODE_ROLE=local"
-  # ══════════════════════════════════════════════════════════════
-  # 出片 参数 —— 回滚 到 11-27 那 套 (11-30 定案).
-  #
-  # 11-27 夜 ~ 11-28 凌晨 的 实测 (53 镜 连轴 3 小时):
-  #   12,234 行/窗口 (39 帧) → 24~26 秒/步, 3.5~3.9 秒/帧, **零 衰减**.
-  # 11-28/11-29 加 的 那 几 道 闸 (缓存闸 / 内存闸 / 放掉 文字塔+VAE /
-  # 窗口 空隙 / 180 秒 冷却 / 22 帧 小窗口) 在 11-30 **全 被 证伪**:
-  #   每步 从 31 秒 一路 爬 到 200+ 秒 (只剩 1/6), 一 镜 从 17 分钟 变 90 分钟.
-  #   一次 连续 3 小时 出片 (11-27) 之所以 零 衰减, 靠 的 就 是 下面 这 套.
-  # ══════════════════════════════════════════════════════════════
-  # 两 片 之间 的 冷却 (秒) —— 11-27 的 值 = 30.
-  #   ⚠ 180 秒 那 次 是 元凶: 冷却 让 GPU 反复 启停 → 每步 31 秒 → 200 秒.
-  #     "GPU 持续满载 会 掉进 低功耗 态" 这个 说法 是 误判 —— 冷却 才 是 元凶.
-  echo "export MLX_VIDEO_COOLDOWN_S=\${MLX_VIDEO_COOLDOWN_S:-30}"
-  # 单个 窗口 的 行数 上限 —— 13500 = 39 帧/窗口 = 12,234 行.
-  #   就 是 11-27 实测 "24~26 秒/步, 全程 平" 的 那一 档. 不 按 内存 自动 选:
-  #   11-30 试过 "≥120G → 11666 行 (22 帧) / 否则 9000 行" —— 窗口 越 碎,
-  #   每 窗口 的 固定 开销 (文字塔 装卸 + 首帧 续接 + 解码) 摊 到 越 少 的 帧 上,
-  #   反而 更 慢 (13.4 秒/帧 vs 6.5 秒/帧).
-  #   ⚠ 大 窗口 也 不 行: 22,176 行 (73 帧) 在 本机 (128G, bf16 文字塔 27G 常驻)
-  #     实测 69 → 79 秒/步 且 在 涨 (活跃 81.9G / 峰值 86.4G) —— 逼近 工作集.
-  echo "export MLX_VIDEO_MAX_ROWS=\${MLX_VIDEO_MAX_ROWS:-13500}"
-  # 每 步 之间 歇 多少 秒 —— **实测 无效, 默认 关**.
-  #   当初 想 用 "每步歇 15 秒 让 GPU 一直 留在 boost", 实测 本机/249 都 照样 从
-  #   27.6 秒/步 一路 爬 到 234 秒/步. 真正 有效 的 是 **窗口 之间 的 整体 空隙**
-  #   (MLX_VIDEO_WINDOW_IDLE_S).
-  echo "export MLX_H3_STEP_GAP_S=\${MLX_H3_STEP_GAP_S:-0}"
-  # 看门狗 门槛 (秒) —— 一步 最慢 实测 217 秒, 300 秒 会 误杀 正在 出 的 片子.
-  echo "export MLX_VIDEO_STALL_S=\${MLX_VIDEO_STALL_S:-600}"
-  # 驱动 静置 窗口 (秒) —— 服务 被 杀 的 时候 手 里 若 还 抓着 几十 G 显存,
-  # IOGPU 驱动 会 进入 挂死 状态 (装 完 权重 后 第一个 步 死等, GPU 0%),
-  # 静置 十几 分钟 才 恢复 (249 实测 12:23 杀 -> 12:35 能 跑). 下 一 次 出片 先 等.
-  echo "export MLX_DRIVER_SETTLE_S=\${MLX_DRIVER_SETTLE_S:-900}"
-  # 显存 余量 (G) —— 决定 MLX 的 上限 (GPU 建议工作集 78G - 余量).
-  # ⚠ 别 给 大: 上限 顶 到 之后 MLX 会 在 eval 内部 批量 dealloc → IOGPU 死等
-  #   (249 实测: 68G 上限 → 第 3 个 窗口 就 卡死; 74G + 窗口之间 trim → 正常).
-  echo "export MLX_OS_RESERVE_GIB=\${MLX_OS_RESERVE_GIB:-4}"
-  # 缓存闸 / 内存闸 —— **关** (11-28 才 加 的 闸, 11-30 回滚).
-  #   关 掉 之后 释放 掉 的 权重 留在 MLX 缓存 里 → 下一 窗口 装回来 命中 缓存,
-  #   **不 触 驱动** —— 也就 没有 "dealloc 发生 在 eval 内部 → IOGPU finalize
-  #   死等 / 每步 越跑越慢" 这 条 路.
-  echo "export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}"
-  echo "export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}"
-  # 权重 钉 在 实体内存 (wired) —— **保留**:
-  #   不 钉 的 话, 内存 一 紧 macOS 就 压缩 权重 → GPU 读权重要 CPU 解压
-  #   (28 秒/步 → 120 秒/步).
-  echo "export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-68}"
-  # 文字塔 / VAE **常驻** (11-27 的 行为, 11-28 才 加 的 放掉 钩子).
-  #   每 窗口 装卸 一遍 14G/9.7G → 释放 掉 的 buffer 装不进 缓存 → 现还 给 驱动
-  #   → dealloc 在 eval 内部 → IOGPU 死等.
-  # 逐 block 求值 (H3M_BLOCK_EVAL) **关掉** —— 每 个 block 之后 mx.eval() 会 打断
-  #   GPU 流水线.
-  # 窗口 之间 **不 空** (11-27 没 这 个 概念) —— 连续满载 才 是 批量出片 的 正道.
-  echo "export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}"
-  echo "export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}"
-  echo "export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-0}"
-  echo "export MLX_VIDEO_WINDOW_IDLE_S=\${MLX_VIDEO_WINDOW_IDLE_S:-0}"
-  # 一 首 歌 最长 多少 秒 (引擎 硬 上限) —— 128G 机器 给 到 480
-  echo "export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}"
-} > "$ENVF"
+_VENV_NAME="$(basename "$(dirname "$PY")")"
+# 环境 文件 = 下面 这 段 模板 (唯一 真源). 两台 机 (本机 128G / 249 96G) 都 用 它,
+# 手工 改 过 的 env.sh 是 11-30 出片 慢 的 根源 —— 别 再 手改.
+cat > "$ENVF" <<EOF
+# MLX Studio 运行 环境 —— 由 install.sh 生成 (别 手改)
+export MLX_STUDIO_HOME="$HOME/.ours/mlx_server"
+export ACE_MLX_ENGINE_DIR="$HOME/.ours/ace-step-engine"
+export ACE_MLX_PYTHON="$HOME/.venvs/ace/bin/python"
+export ACE_MLX_CHECKPOINTS="$HOME/.ours/models/ace-step-mlx"
+export ACE_MLX_SONGS="$HOME/.ours/ace-songs"
+export MM3_PYTHON="$HOME/.venvs/$_VENV_NAME/bin/python"
+export MM3_MODEL_DIR="$HOME/.ours/models/MiniMax-Music3-4bit"
+export MM3_SONGS="$HOME/.ours/music3-songs"
+export H3M_PORT_DIR="$HOME/.ours/vendor/minimax-h3_mlx_src"
+export H3M_KREA_DIR="$HOME/.ours/vendor/krea2_engine_src"
+export H3M_KREA_DIR_W="$HOME/.ours/models/Krea-2-Turbo-MLX-Serve-mixed-4-8"
+export H3M_MLX_ROOT="$H3_ROOT"
+export H3M_QUANT_DIR="$HOME/.ours/quant/h3-mlx-4bit"
+export PATH="/opt/homebrew/bin:$HOME/.ours/bin:/usr/local/bin:\$PATH"
+export MLX_NODE_ROLE=local
+export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}
+
+# 4bit 文字塔 (14.2G, 代替 bf16 48.7G) —— DiT 循环 之外 常驻, 循环 期间 放掉.
+export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
+
+# ============================================================
+# 2026-11-30 · 定案 —— 请求 路径 回滚 到 11-27, 内存 那 一 半 用 对 的 做法
+#
+#   1) server.py = 11-27 (b8073a2): 没有 行数 预算 / 冷却 / 看门狗 / 窗口 空隙.
+#      一 条 请求 = 一个 镜头; 长镜 由 服务端 chain_windows 自己 串窗 (末帧续接).
+#      11-28/11-29 加 的 那 几 道 闸 全 被 证伪 (出片 从 3.5~3.9 秒/帧 掉到 13.4).
+#   2) H3M_BLOCK_EVAL=1 (代码 默认 就是 开): DiT 逐 block 求值 → 活 激活 只 剩
+#      一个 block (~2G), 而不是 50 个 block 的 中间量 (~82G).
+#      关 掉 = 慢 3~4 倍 + 把 机器 推进 压缩器 (每步 34 秒 → 204 秒).
+#      ⚠ 11-30 回滚 时 误 把它 设 成 0 —— 那 等于 关 掉 内存 墙 的 唯一 解药.
+#   3) H3M_PURGE_FILE_CACHE=1: 装完 模型 **把 文件页缓存 挤掉** (mlx_mem.purge_file_cache,
+#      不 需要 root, 分 2G 一步 制造 压力, 内核 回收 干净 文件页 1:1).
+#      ⚠⚠ 这 是 整 条 链 的 病根 (11-28 就 写 在 mlx_mem.py 里, 我 11-30 误 改 成 0):
+#         MLX 装 权重 = 拷进 Metal buffer (44G) + 权重 文件 赖 在 文件页缓存 (38G)
+#         = 82G / 96G → macOS 只好 压缩 显存 (压缩器 涨 到 10G) → 权重 被 压 →
+#         GPU 每 读 一次 权重要 CPU 解压 → 每步 30 秒 变 111~207 秒.
+#      实测 (249, 2026-11-30 21:58, 关 掉 挤缓存): 压缩器 10G, 步时 121.8/114.1/111.3 秒.
+#   4) H3M_RELEASE_TE=0 / H3M_RELEASE_VAE=0: 文字塔 / VAE 常驻 (4bit 塔 14.2G).
+#      · ⚠ VAE **不能** 放 (H3M_RELEASE_VAE=1): 放 完 VAE 之后 的 DiT 第一步
+#        永远 等 不 到 (IOGPU dealloc 死等). 2026-11-30 复现: "VAE 已 放掉 (23.6G)"
+#        之后 DiT 第一步 9 分钟 不 出来.
+#      · 文字塔 放掉 (RELEASE_TE=1) 也 没用: 活跃 降到 33.8G, 但 机器 照样 顶到
+#        95G (MLX 缓存 涨 到 39G) → 压缩器 8.7G → 73 帧 窗口 一样 >100 秒/步.
+#   5) 内存 闸 **全 关** (MLX 一个 限额 都 不 设) —— 249 上 唯一 测过 "快" 的 组合:
+#      2026-11-30 21:14 实测 39 帧 窗口 = 29.8~32.4 秒/步, 全平 (11-27 基线 31 秒/步).
+#      · 限额 **不能** 开: 缓存 封 8G / MLX 上限 68G → MLX 反复 还 buffer (thrash)
+#        → 39 帧 窗口 步时 207 → 166 → 144 秒 (2026-11-30 21:57 实测).
+#      · wired 钉 68G 也 别 开: 11-27 那 套 没 有.
+#      · 代价: MLX 会 把 缓存 涨 到 ~24G (总量 79G) → 操作系统 要 靠 压缩器 顶一下
+#        (压缩器 ~1G, 39 帧 窗口 不 致命). 窗口 一 超过 73 帧 → 压缩器 涨 到 8.7G
+#        → 步时 >100 秒 —— 所以 窗口 必须 ≤39 帧.
+# ============================================================
+export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-1}
+export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-1}
+export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}
+export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
+export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
+export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
+export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
+EOF
+say "环境 文件: $ENVF"
 say "环境 文件: $ENVF"
 
 # ================================================================= 5. 桌面 App
