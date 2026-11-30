@@ -643,6 +643,22 @@ class Srv:
             print("[video] %s 窗口 %d/%d 出完 (用了 %.1f 秒)"
                   % (time.strftime("%H:%M:%S"), wi+1, len(plan), time.time()-_tw),
                   file=sys.stderr, flush=True)
+            # —— 窗口 之间 让 GPU 回到 boost (2026-11-30 实测, 关键) ——
+            # Apple 平台 的 行为: GPU **持续满载** 时 会 进 低功耗 状态 (时钟掉下去),
+            #   实测 (249, M5 Ultra): 空载 150 秒 → 97.7 TFLOPS; 持续满载 20 秒 →
+            #   6.1 TFLOPS; 满载 7 分钟 回 不 来; **再 空载 150 秒 → 完全恢复**.
+            #   CPU 完全 不 受影响 → 这 是 GPU 侧 的 功耗管理, 不是 代码/内存/驱动.
+            #   症状: 同 一 个 窗口 里, 第 1 步 27.6 秒, 第 7 步 53.9 秒 (慢 2 倍);
+            #   下 一 个 窗口 从 51 秒 开始 (没 恢复). 片 与 片 之间 的 冷却 (VIDEO_COOLDOWN_S)
+            #   只 管 "每 条 的 第一 个 窗口" —— 窗口 之间 一次 都 不 空 → 后 面 的 窗口
+            #   全 是 降 功耗 状态 (249 实测 51 → 202 秒/步, 一 镜 要 90 分钟).
+            # 现在: 窗口 之间 空 MLX_VIDEO_WINDOW_IDLE_S 秒 (默认 120) → 每 个 窗口
+            #   都 从 boost 状态 起跑.
+            _gap = float(os.environ.get("MLX_VIDEO_WINDOW_IDLE_S", "0"))
+            if _gap > 0 and wi < len(plan) - 1:
+                print("[video] %s 空 %.0f 秒 让 GPU 回 boost (持续满载 会 降功耗)"
+                      % (time.strftime("%H:%M:%S"), _gap), file=sys.stderr, flush=True)
+                time.sleep(_gap)
             if writer is None and out_path and wi==0:
                 # 第 一 个 窗口 出 完 才 起 ffmpeg —— 因为 要 知道 真实 的 fps / 画布 大小
                 try:
@@ -666,15 +682,12 @@ class Srv:
                 from PIL import Image
                 cur=[Image.fromarray(np.ascontiguousarray(r.video[-1]))]
                 cur_anchors=("first",)
-            # —— 窗口 之间 把 缓存 还 回 去 ——
-            # 一个 5 秒 片 现在 拆 成 4 个 窗口 串 行 出; 每个 窗口 的 激活 都不 小,
-            # 缓存 顶 满 之后 MLX 会 在 eval **内部** 批量 dealloc → IOGPU 的 finalize
-            # ioctl 卡死 (249 实测: 第 3 个 窗口 就 死等, GPU 占用 67.26G / MLX 上限 67.8G).
-            # 窗口 结束 (GPU 已 排空) 之后 把 缓存 当场 还掉 → 下 一个 窗口 从 干净 状态 开始.
-            try:
-                mlx_mem.trim("窗口之间")
-            except Exception:
-                pass
+            # ⚠ 2026-11-30 回滚: 窗口 之间 **不 再** trim 缓存.
+            #   trim() 里 的 mx.clear_cache() 会 让 MLX 在 下一次 分配 时 归还 Metal
+            #   buffer —— 那时 eval 可能 已经 开始 → IOGPU 的 finalize ioctl 卡死 →
+            #   下一个 窗口 的 每 步 从 33 秒 变成 53 → 202 秒 (249, 11-29 夜 实测).
+            #   11-27 快批 时 没有 这 一 步, 每 步 稳 在 11.5~33 秒.
+            pass
         if writer is not None:
             try:
                 writer.close()
@@ -1945,7 +1958,12 @@ class H(BaseHTTPRequestHandler):
             return
         if p=="/health":
             fr=free_gib(); av=avail_gib(); ms=mem_stat()
-            self._j({"status":"ok","node":NODE,"loaded":self.srv.loaded_engines(),"idle_s":getattr(self.srv,"idle_evict_secs",IDLE_S),"route":route_now(),"free_gib":round(fr,1) if fr is not None else None,
+            self._j({"status":"ok","node":NODE,"loaded":self.srv.loaded_engines(),"idle_s":getattr(self.srv,"idle_evict_secs",IDLE_S),"route":route_now(),
+                      # 2026-11-30: 客户端 (补渲 脚本) 用 这个 字段 判断 "现在 有 没有 片 在 出" ——
+                      #   忙 的 时候 硬 发, 服务端 会 排队 等 锁, 等 不 到 就 504 "无结果",
+                      #   客户端 白 等 一轮, GPU 白 烧. 让 客户端 先 等 空闲.
+                      "video_busy":bool(getattr(self.srv,"_video_busy",False)),
+                      "free_gib":round(fr,1) if fr is not None else None,
                       "avail_gib":round(av,1) if av is not None else None,
                       "mem":{k:round(v,1) for k,v in ms.items()} if ms else None})
         elif p=="/unload":
@@ -3410,9 +3428,14 @@ def main():
     # 资料库: 后台 扫 一次 产物 目录 (补 回 重启 前 生成 的 卡片) —— 不 阻塞 启动
     try: srv.start_library_scan()
     except Exception: pass
+    _limtxt = ("%sG" % _lim.get("memory_limit_gib")) if _lim.get("applied") else "不设"
+    if _lim.get("applied"):
+        _limtxt += " / 缓存 %sG" % _lim.get("cache_limit_gib")
+        if _lim.get("wired_limit_gib"):
+            _limtxt += " / 钉住 %sG" % _lim.get("wired_limit_gib")
     print(f"[mlx_server] 自 研 多 模 态 服 务 {a.host}:{a.port} "
           f"(视 频 排 他 + 置 闲 {a.idle_evict_secs}s 自动 卸 / 可 用 <{MIN_FREE_GIB}G 拒 视 频 / "
-          f"os-reserve {a.os_reserve_gib}G / MLX 上限 {_lim.get('memory_limit_gib')}G)",
+          f"os-reserve {a.os_reserve_gib}G / MLX 上限 {_limtxt})",
           file=sys.stderr,flush=True)
     # ThreadingHTTPServer: LLM 加 载 2min+ 时 不 会 堵 住 /health 等 其 它 请 求
     class HttpSrv(ThreadingHTTPServer):

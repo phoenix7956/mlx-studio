@@ -46,6 +46,80 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
+
+# =============================================================================
+# 文字塔 (Qwen3-VL) 的 量化 —— 跟 DiT 的 量化 是 两 件 事, 但 用 同一 套 机制.
+#
+# 为什么 要 单独 做: H3 的 文字塔 是 Qwen3-VL 32B 的 前 50 层, bf16 下 **48.7G**,
+# 而 DiT 4bit 才 24G, 视频 VAE 9.7G —— 三个 加 起来 82G. 出片 机 只有 96G,
+# 模型 自己 就 塞 满 了, 激活 只 剩 十几 G, 再 来 一 条 长一点 的 片 子 就 把
+# macOS 推进 压缩器 (实测 加载 完 压缩器 就 63G), 后面 每 步 都 慢 到 120 秒.
+#
+# 量化 之后 文字塔 ~24G (8bit) / ~14G (4bit) —— 激活 有 几十 G 余量, 长批次 才 稳.
+#
+# 注意: embed_tokens (1.6G) 是 查表 不是 矩阵乘, 量化 没意义, 保持 bf16.
+# =============================================================================
+
+#: 文字塔 语言 部分 的 线性层 (占 参数 质量 的 几乎 全部).
+TE_LANGUAGE_LINEARS = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+)
+
+#: 视觉塔 的 线性层 (小, 但 首尾帧 路径 必需 —— 一样 量化).
+TE_VISION_LINEARS = (
+    "attn.qkv",
+    "attn.proj",
+    "mlp.linear_fc1",
+    "mlp.linear_fc2",
+)
+
+
+def te_predicate(bits: int = 8, group_size: int = 64, counts: dict | None = None, verbose: bool = False):
+    """`nn.quantize` 的 判定 —— 文字塔 里 哪些 线性层 要 量化.
+
+    量化 / 加载 两 边 必须 用 同一个 判定, 否则 权重 对不上 名字.
+    """
+
+    def predicate(path: str, module: nn.Module) -> bool | dict:
+        if not isinstance(module, nn.Linear):
+            return False
+        if not any(path.endswith(s) for s in TE_LANGUAGE_LINEARS + TE_VISION_LINEARS):
+            return False
+        if module.weight.shape[-1] % group_size:
+            if verbose:
+                print(f"  skip {path}: in_features {module.weight.shape[-1]} "
+                      f"not divisible by group_size {group_size}")
+            return False
+        if counts is not None:
+            counts[bits] = counts.get(bits, 0) + 1
+        return {"group_size": group_size, "bits": bits}
+
+    return predicate
+
+
+def apply_te_quantization_structure(language, vision, bits: int = 8, group_size: int = 64,
+                                    vision_bits: int | None = None) -> None:
+    """把 文字塔 的 模块树 换成 量化 结构 (权重 还是 空 的, 靠 后续 加载 填).
+
+    语言塔 和 视觉塔 分开 量化 —— 两者 的 参数 路径 不一样, 一起 量化 会 混.
+
+    `vision_bits=None` → **视觉塔 不 量化** (保持 bf16).
+    这 是 实测 出来 的: 视觉塔 只有 1.2G, 量化 省 不 了 什么, 但 它 的 误差 会 通过
+    deepstack 注入 放大 到 条件 向量 的 80%+ —— 视觉塔 保持 bf16, 语言塔 量化,
+    条件 向量 的 误差 只有 1.8%.
+    """
+    nn.quantize(language, group_size=group_size, bits=bits,
+                class_predicate=te_predicate(bits, group_size))
+    if vision is not None and vision_bits:
+        nn.quantize(vision, group_size=group_size, bits=vision_bits,
+                    class_predicate=te_predicate(vision_bits, group_size))
+
 # Suffixes of the linear layers that carry the DiT's weight mass.
 CORE_LINEARS = (
     ".attn.qkv_proj",

@@ -714,7 +714,12 @@ def release_buffers(tag=""):
         (cache_limit 只 决定 "缓存 到 多少 就 开始 还", 还 的 动作 本身 就 是
          在 下一次 分配 时 触发 的 —— 那 时 eval 可能 已经 开始 了.)
     """
-    if os.environ.get("MLX_RELEASE_BUFFERS", "1").strip() == "0":
+    # ⚠ 2026-11-30: 默认 **关** (原来 是 "1" = 每次 都 调 mx.clear_cache()).
+    #   见 上 面 的 说明 —— 当场 归还 buffer 会 卡 IOGPU (finalize ioctl 死等).
+    #   放 文字塔 / VAE 靠 的是 "del 引用 + gc" (engine.py 里 的 _free 之前 那 一步),
+    #   **不 需要** 这 个 clear_cache —— 实测 249 放 掉 之后 31.5 秒/步, 稳.
+    #   要 恢复 老 行为: MLX_RELEASE_BUFFERS=1
+    if os.environ.get("MLX_RELEASE_BUFFERS", "0").strip() in ("0", "false", "no"):
         return {"freed_gib": 0.0, "skipped": True}
     try:
         import mlx.core as mx
@@ -757,6 +762,17 @@ def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
         mem_gib = float(os.environ.get("MLX_MEM_LIMIT_GIB", "0"))
     if cache_gib is None:
         cache_gib = float(os.environ.get("MLX_CACHE_LIMIT_GIB", "0"))
+    # ⚠ 2026-11-30 定案 (实测 出来的, 别 再 乱 动):
+    #   三道闸 (memory_limit / cache_limit / wired_limit) **必须 开** —— 这是 11-27/11-28
+    #   快 的 原因, 不 是 慢 的 原因:
+    #     · wired_limit(68G) 把 权重 钉 住 → macOS **不压缩** 权重.
+    #       权重 一 被 压缩, GPU 每 读 一 次 都 要 CPU 解压 → 每 步 从 33 秒 变 84 秒
+    #       (实测: 关 掉 wired → 压缩器 10G / 每 步 84 秒; 开 着 → 压缩器 0.4G / 33 秒).
+    #     · cache_limit(12G) 让 MLX **不要 现 还** buffer —— 现 还 发生 在 eval 内部
+    #       → IOGPU 的 finalize ioctl 卡 死 (主线程 卡 在 eval 的 wait).
+    #     · memory_limit(≈GPU 工作集 - reserve) 挡住 "MLX 一路 顶 到 86.7G".
+    #   真正 的 毒 是 **clear_cache()** —— 见 trim() / release_buffers() 的 说明.
+    #   那 两 处 已经 改成 不 再 调 它; 这里 的 闸 **保持 开着**.
     if not mem_gib:
         # 上限 = min(GPU 建议 工作集, 物理内存) - reserve
         ceiling = gpu_ws if gpu_ws > 0 else phys
@@ -803,16 +819,20 @@ def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
 
 
 def trim(tag=""):
-    """把 缓存 立刻 还 给 系统 (gc + clear_cache) —— 每 条 片子 结束 后 调."""
+    """把 缓存 立刻 还 给 系统 (gc) —— 每 条 片子 结束 后 调.
+
+    ⚠ 2026-11-30 回滚: **不再 调 mx.clear_cache()**.
+       clear_cache 会 把 MLX 缓存 里 的 Metal buffer 当场 释放 —— 而 MLX 归还 buffer
+       发生 在 "下一次 分配" 的时候, 那 时 eval 可能 已经 开始 → 归还 卡 在
+       IOGPU 的 finalize ioctl 上 (死等). 249 实测: 窗口 之间 这么 清 一次,
+       下一个 窗口 的 每 步 就 从 33 秒 变成 53 → 202 秒.
+       现在 只 做 gc.collect() (Python 对象 的 引用 释放), 不 碰 驱动 的 buffer.
+    """
     before = mlx_mem()
     gc.collect()
     try:
         import mlx.core as mx
         sync()          # 先 让 GPU 排空 —— 见 sync() 注释 (死等 的 根因)
-        if hasattr(mx, "clear_cache"):
-            mx.clear_cache()
-        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
-            mx.metal.clear_cache()
     except Exception:
         pass
     gc.collect()

@@ -14,6 +14,7 @@ the 13B of `adaln_proj` is then dropped — see :mod:`minimax_h3_mlx.adaln`.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,23 @@ from .packing import (
     unpatchify_video_tokens,
     video_latent_num_frames,
 )
+
+# —— 每 个 去噪 步 之间 的 让步 (秒) ——
+# GPU **持续 满载** 时, 平台 会 降 功耗 (boost 时钟 掉 下去) —— 现象:
+# 同 一 条 片子, 同一 个 行数, 前 几 步 26 秒/步, 跑 到 第 4 步 变 40 秒/步.
+# 实测 (249, 2026-11-29, 1344x768 39 帧 12234 行):
+#     26.4 / 25.6 / 26.0 / 29.2 / 40.4 / 39.6 秒
+# 不是 驱动 坏了 (recoveryCount=0), 不是 内存 不够 (压缩器 0.8G, 可用 63G),
+# 不是 热 告警 (pmset -g therm 无 记录) —— 就是 **持续 满载**.
+# ⚠️ 试过 **每 步 之间 歇 15 秒** —— 之前 误判 成 "更慢", 其实 **不是**:
+#   歇 15 秒 那 次 的 步 时 是 41.4 / 40.3 / 40.3 秒, 而 **纯 计算 是 26 秒**
+#   (41.4 = 26.4 + 15). 也就是说 **歇息 本身 不 影响 GPU 速度**, 只是 每步 多 花 15 秒.
+#   所以: 默认 关 (0) —— 要 "让 GPU 歇" 的 时候 再 用 这个 开关.
+#
+# ⚠️ 真正 的 "慢/卡" **不是** 降功耗, 是 **驱动 挂死** (见 mlx_mem.py 的 原生 栈 说明):
+#   MLX 在 eval 内部 批量 归还 Metal buffer -> IOGPU 的 finalize ioctl 卡 死
+#   -> 主线程 卡 在 mlx::core::eval 的 condition_variable::wait, 而 GPU 利用率 0%.
+STEP_GAP_S = float(os.environ.get("MLX_H3_STEP_GAP_S", "0"))
 from .scheduler import MiniMaxH3Scheduler
 
 
@@ -72,9 +90,29 @@ class MiniMaxH3Pipeline:
         self.text_encoder = text_encoder
         self.video_vae = video_vae
         self.audio_vae = audio_vae
+        # 画布 换算 要 用 的 压缩比 —— **记 在 这 里**: 出片 的 中间 阶段 VAE 可能 被 放掉
+        # (见 engine.py 的 权重 生命周期), 那 时 再 去 问 video_vae 就 拿 不 到 了.
+        try:
+            self._spatial_ratio = int(video_vae.config.spatial_compression_ratio)
+        except Exception:
+            self._spatial_ratio = 16
         self.config = config or PipelineConfig()
         self._cache: ModulationCache | None = None
         self._cache_timesteps: tuple[float, ...] | None = None
+        # —— 权重 生命周期 钩子 (长批次 的 内存 压力 治理) ——
+        # 文字塔 26.7G, 视频 VAE 9.7G —— 两者 加 起来 比 激活 还 大, 而且 只 在 出片 的
+        # 头尾 用 到: 文字塔 只 用来 编码 提示词/首帧 (几 秒), VAE 只 用来 解码 (最后).
+        # 中间 那 几分钟 的 DiT 循环 里, 它们 是 **纯 占用**.
+        # 让 调用方 (engine.py) 在 不用 的 时候 把 它们 放 掉, 机器 就 不会 因为 塞 不 下
+        # 而 让 macOS 压缩 权重 —— 压缩 掉 的 权重 会 让 每 一步 都 慢 5-10 倍.
+        # 回调 都是 可选 的 (None = 不 管), 端口 自己 用 不 关心.
+        self.release_text_encoder = None   # 文字 编码 完 之后 调
+        self.release_vae = None            # 首帧 编码 完 (VAE 最后 一次 用) 之后 调
+        self.restore_vae = None            # 解码 之前 调
+        # 每 完成 一个 去噪 步 就 回调 一次 —— 给 StallWatchdog 当 "有 进展" 的 信号.
+        # ⚠ 没有 它 看门狗 只能 靠 GPU 利用率 猜, 而 那个 读数 在 纯 计算 负载 时
+        #   经常 是 0% -> 把 VAE 解码 误判 成 卡死 (249, 2026-11-28 踩过).
+        self.on_step_done = None
 
     @classmethod
     def from_pretrained(
@@ -247,6 +285,9 @@ class MiniMaxH3Pipeline:
         refs = list(ref_images or [])
         # 参考图 排在 前面 —— 提示词 里 的 <Picture 1> 就是 第 一 张 参考图。
         prompt_embeds, text_token_tags = self.text_encoder.encode(prompt, refs + list(images or []))
+        # ⚠ 先 把 结果 落地 (求值) 再 放 文字塔 —— encode 返回 的 是 **惰性** 数组,
+        #   它 还 引用 着 文字塔 的 buffer; 不 求值 就 放 掉 = use-after-free.
+        mx.eval(prompt_embeds)
 
         # 2. Geometry.
         if height is None or width is None:
@@ -255,7 +296,7 @@ class MiniMaxH3Pipeline:
             raise ValueError(f"`height` and `width` must be multiples of 32, got {height}x{width}.")
         num_frames = align_num_frames(int(round(duration_seconds * FPS)))
         num_latent_frames = video_latent_num_frames(num_frames)
-        ratio = self.video_vae.config.spatial_compression_ratio
+        ratio = self._spatial_ratio
         latent_height, latent_width = height // ratio, width // ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
         patch_size = self.dit.config.patch_size
@@ -279,6 +320,25 @@ class MiniMaxH3Pipeline:
         condition_rows = None
         if images:
             condition_rows = self._encode_keyframes(images, height, width)
+            mx.eval(condition_rows)      # 同理: 求值 之后 才 能 放 VAE
+        # ⚠ 文字塔 放 掉 —— 但 **必须 等 首帧 编码 完** 才 放.
+        #
+        # 之前 是 放 在 提示词 编码 之后 (紧 接 着 就是 首帧 的 VAE 编码), 实测 **死等**:
+        #   刚 释放 掉 文字塔 的 27G, 紧接 的 大 分配 就 把 Metal 驱动 卡 在
+        #   IOGPUMetalResource init (sample 抓 到 的 原生 栈:
+        #     mx.eval → condition_variable::wait → gpu::eval → qmm_splitk →
+        #     concatenate_gpu → MetalAllocator::malloc → IOGPUMetalResource init)
+        #   —— 驱动 拿 不 到 新 显存, 就 一直 卡 着. 首帧 编码 走 的 是 视频 VAE,
+        #   不 依赖 文字塔, 所以 挪 到 这里 既 安全 又 能 让 DiT 循环 期间
+        #   **只 留 DiT (23.5G)**, 显存 峰值 从 63G 掉 到 36G.
+        if self.release_text_encoder is not None:
+            self.release_text_encoder()
+        # ⚠ VAE 可能 被 放掉 (DiT 循环 期间 省 9.7G 显存) —— 后面 step 4 还要 用
+        #   它的 通道 数, 所以 **先 把 标量 取 出来**, 放 掉 后 就 问 不 到 了.
+        video_latent_channels = self.video_vae.config.latent_channels
+        audio_latent_channels = self.audio_vae.config.latent_channels
+        if self.release_vae is not None:
+            self.release_vae()
 
         # 4. Initial noise. Draw order matches the reference — the conditioning noise comes off the
         #    request generator first, then video, then audio — so a seed reproduces the same run.
@@ -291,11 +351,11 @@ class MiniMaxH3Pipeline:
             )
 
         latents = mx.random.normal(
-            (1, self.video_vae.config.latent_channels, num_latent_frames, latent_height, latent_width)
+            (1, video_latent_channels, num_latent_frames, latent_height, latent_width)
         ).astype(mx.float32)
         video_rows = patchify_video_latents(latents, patch_size)
         audio_rows = mx.random.normal(
-            (num_audio_latents * AUDIO_CHANNELS, self.audio_vae.config.latent_channels)
+            (num_audio_latents * AUDIO_CHANNELS, audio_latent_channels)
         ).astype(mx.float32)
         if condition_rows is not None:
             video_rows = mx.concatenate([condition_rows, video_rows])
@@ -346,14 +406,30 @@ class MiniMaxH3Pipeline:
             )
             mx.eval(video_rows, audio_rows)
             step_times.append(time.perf_counter() - started)
+            # 有 进展 了 —— 看门狗 靠 这个 重置 计时 (见 __init__ 里 的 on_step_done).
+            cb = getattr(self, "on_step_done", None)
+            if cb is not None:
+                try:
+                    cb(i + 1, step_times[-1])
+                except Exception:
+                    pass
             if verbose:
                 done = i + 1
                 mean = sum(step_times) / len(step_times)
                 eta = mean * (len(video_sched.timesteps) - done)
                 print(f"  step {done}/{len(video_sched.timesteps)}  "
                       f"{step_times[-1]:.1f}s  eta {eta / 60:.1f} min", flush=True)
+            # —— 每 步 之间 让 GPU 歇 一会儿 (默认 关) ——
+            # 持续 满载 → 平台 降 功耗 → 后 面 的 步 慢 1.5 倍 (见 STEP_GAP_S 的 说明).
+            # 最后 一 步 后面 不歇 (后面 是 VAE 解码, 已经 不 是 满载 了).
+            if STEP_GAP_S > 0 and i + 1 < len(video_sched.timesteps):
+                if verbose:
+                    print(f"  … 歇 {STEP_GAP_S:.0f} 秒 (让 GPU 拉 回 频率)", flush=True)
+                time.sleep(STEP_GAP_S)
 
         # 7. Decode both modalities.
+        if self.restore_vae is not None:
+            self.restore_vae()
         video = self._decode_video(video_rows[n_cond_v:], num_latent_frames, latent_height, latent_width)
         audio = self._decode_audio(audio_rows[n_cond_a:], num_audio_latents)
         total = time.perf_counter() - run_started

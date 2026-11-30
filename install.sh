@@ -534,6 +534,22 @@ ENVF="$RUNTIME/env.sh"
   echo "export MLX_OS_RESERVE_GIB=\${MLX_OS_RESERVE_GIB:-4}"
   echo "export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-12}"
   echo "export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-68}"
+  # ⚠ 2026-11-30 出片 速度 的 定案 (249 + 本机 实测, 一 镜 从 90 分钟 回到 38 分钟):
+  #
+  # 1) 文字塔 / VAE 在 DiT 循环 期间 **放掉** (活跃 49.3G → 23.6G).
+  #    模型 常驻 49.3G + 缓存 12G 已经 吃掉 GPU 工作集 (78G) 的 大头, 激活 再 涨 就
+  #    顶过 线 → macOS 压缩器 接管 → 每 步 慢 3~4 倍 (87~115 秒/步).
+  #    放掉 之后 活跃 只 23.6G, 激活 有 几十 G 余量 → **31.5 秒/步, 而且 稳**.
+  # 2) 逐 block 求值 (H3M_BLOCK_EVAL) **关掉**.
+  #    每 个 block 之后 mx.eval() 会 打断 GPU 流水线; 内存 不 紧张 时 那 是 纯 亏.
+  #    (以前 关 掉 会 慢 3-4 倍 —— 那 是 因为 惰性 图 把 50 层 中间量 全 活 到 最后,
+  #     撞 上 压缩器; 现在 内存 有 余量 了, 关掉 反而 快.)
+  # 3) 窗口 之间 的 空隙 默认 关 (MLX_VIDEO_WINDOW_IDLE_S=0) —— 空 150 秒 确实 能 让
+  #    GPU 回 boost (下一 窗口 第一步 从 51 秒 回 28 秒), 但 墙钟 不 划算 (省 90 花 150).
+  echo "export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-1}"
+  echo "export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-1}"
+  echo "export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-0}"
+  echo "export MLX_VIDEO_WINDOW_IDLE_S=\${MLX_VIDEO_WINDOW_IDLE_S:-0}"
   # 一 首 歌 最长 多少 秒 (引擎 硬 上限) —— 128G 机器 给 到 480
   echo "export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}"
 } > "$ENVF"
