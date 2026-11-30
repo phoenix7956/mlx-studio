@@ -742,6 +742,31 @@ def release_buffers(tag=""):
         return {"freed_gib": 0.0}
 
 
+def _limit_env(name):
+    """读 一个 限额 环境变量 —— 返回 (kind, value).
+
+    kind = "unset" (没 设 → 用 默认) / "num" (具体 多少 G) / "off" (**不 设 这 道 闸**).
+
+    ⚠ 2026-11-30: "off" 是 新 加 的 —— 用来 **回到 11-27 那 套**:
+       mlx_mem.py 是 11-28 才 出现 的; 11-27 出片 (3 小时 53 镜, 每步 28~75 秒,
+       全程 不 衰减) 的 时候 **MLX 一个 限额 都 没 设**. 后来 加 的 12G 缓存闸,
+       在 长批次 里 让 MLX 每 窗口 都 要 现 还 buffer 给 驱动 (dealloc 发生 在
+       eval 内部 → IOGPU finalize 死等) → 每步 从 31.5 秒 一路 爬 到 51 → 202 秒.
+       关掉 缓存闸 → MLX 自己 管 buffer 缓存 (缓存上限 跟 内存上限 一样),
+       释放 掉 的 权重 还 在 缓存 里 → 下 一 窗口 装 回 来 是 命中 缓存, 不 触 驱动.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return ("unset", None)
+    raw = raw.strip().lower()
+    if raw in ("off", "none", "unlimited", "no", "-1"):
+        return ("off", None)
+    try:
+        return ("num", float(raw))
+    except ValueError:
+        return ("unset", None)
+
+
 def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
     """给 MLX 设 内存 上限 —— 让 它 别 把 系统 顶 到 压缩器.
 
@@ -758,38 +783,59 @@ def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
     gpu_ws = gpu_working_set_gib()
     if reserve_gib is None:
         reserve_gib = float(os.environ.get("MLX_OS_RESERVE_GIB", "6"))
+    want_mem = True
+    want_cache = True
     if mem_gib is None:
-        mem_gib = float(os.environ.get("MLX_MEM_LIMIT_GIB", "0"))
+        _k, _v = _limit_env("MLX_MEM_LIMIT_GIB")
+        if _k == "num":
+            mem_gib = _v
+        elif _k == "off":
+            want_mem = False
     if cache_gib is None:
-        cache_gib = float(os.environ.get("MLX_CACHE_LIMIT_GIB", "0"))
-    # ⚠ 2026-11-30 定案 (实测 出来的, 别 再 乱 动):
-    #   三道闸 (memory_limit / cache_limit / wired_limit) **必须 开** —— 这是 11-27/11-28
-    #   快 的 原因, 不 是 慢 的 原因:
-    #     · wired_limit(68G) 把 权重 钉 住 → macOS **不压缩** 权重.
-    #       权重 一 被 压缩, GPU 每 读 一 次 都 要 CPU 解压 → 每 步 从 33 秒 变 84 秒
-    #       (实测: 关 掉 wired → 压缩器 10G / 每 步 84 秒; 开 着 → 压缩器 0.4G / 33 秒).
-    #     · cache_limit(12G) 让 MLX **不要 现 还** buffer —— 现 还 发生 在 eval 内部
-    #       → IOGPU 的 finalize ioctl 卡 死 (主线程 卡 在 eval 的 wait).
-    #     · memory_limit(≈GPU 工作集 - reserve) 挡住 "MLX 一路 顶 到 86.7G".
-    #   真正 的 毒 是 **clear_cache()** —— 见 trim() / release_buffers() 的 说明.
-    #   那 两 处 已经 改成 不 再 调 它; 这里 的 闸 **保持 开着**.
-    if not mem_gib:
+        _k, _v = _limit_env("MLX_CACHE_LIMIT_GIB")
+        if _k == "num":
+            cache_gib = _v
+        elif _k == "off":
+            want_cache = False
+    # ⚠ 2026-11-30 (第二 次 定案 —— 这次 有 数据):
+    #   · wired_limit(68G) **保持 开** —— 把 权重 钉 住, macOS 不 压缩 权重.
+    #     (实测: 关 掉 → 压缩器 10G / 每 步 84 秒; 开 着 → 压缩器 0.2G / 31.5 秒.)
+    #   · memory_limit(≈GPU 工作集 - reserve) **保持 开** —— 挡住 "MLX 一路 顶 到
+    #     86.7G" (超 GPU 建议 工作集 → macOS 压缩 → 慢 3~4 倍).
+    #   · cache_limit **可以 关** (MLX_CACHE_LIMIT_GIB=off) —— 这 一 道 闸 是
+    #     11-28 才 加 的, 也 是 **长批次 越 跑 越慢 的 真凶**:
+    #       缓存 上限 12G → MLX 装 不 下 释放 掉 的 文字塔/VAE buffer → 每个 窗口
+    #       都 要 把 buffer **现 还 给 驱动** (dealloc 发生 在 eval 内部 → IOGPU
+    #       finalize 死等) → 每步 31.5 → 51 → 202 秒, 而且 回 不 来.
+    #     关 掉 之后 缓存 上限 跟 内存 上限 一样 (MLX 的 默认), 释放 掉 的 权重
+    #     留在 缓存 里 → 下 一 窗口 装 回 来 命中 缓存, 不 触 驱动.
+    if not mem_gib and want_mem:
         # 上限 = min(GPU 建议 工作集, 物理内存) - reserve
         ceiling = gpu_ws if gpu_ws > 0 else phys
         mem_gib = max(8.0, min(ceiling, phys) - reserve_gib)
-    if not cache_gib:
+    if not cache_gib and want_cache:
         # 缓存 也 占 GPU 工作集 —— 但 **不能 太 小**:
         #   缓存 太 小 → MLX 每次 分配 都要 现 还 一 批 buffer 给 驱动
         #   → dealloc 发生 在 eval 内部 → IOGPU 驱动 卡 死 (死等).
         # 8G 够 装 下 DiT 一个 block 的 中间量, 又 不 会 把 权重 挤出 77.8G 的 线.
         cache_gib = min(8.0, mem_gib / 8.0)
+    if not want_mem:
+        # 缓存 上限 默认 **跟 内存 上限 一致** (MLX 文档). 内存闸 关了 → 缓存闸 也 一起 关,
+        # 否则 会 误 设 成 8G (比 默认 严) —— 反而 又 逼 出 dealloc.
+        want_cache = False
+    if not want_mem:
+        mem_gib = 0.0
+    if not want_cache:
+        cache_gib = 0.0
     out = {"physical_gib": round(phys, 1), "gpu_working_set_gib": round(gpu_ws, 1),
-           "memory_limit_gib": round(mem_gib, 1),
-           "cache_limit_gib": round(cache_gib, 1), "applied": False}
+           "memory_limit_gib": round(mem_gib, 1) if want_mem else 0,
+           "cache_limit_gib": round(cache_gib, 1) if want_cache else 0,
+           "memory_limit_on": want_mem, "cache_limit_on": want_cache, "applied": False}
     try:
         import mlx.core as mx
-        mx.set_memory_limit(int(mem_gib * 1073741824))
-        if hasattr(mx, "set_cache_limit"):
+        if want_mem:
+            mx.set_memory_limit(int(mem_gib * 1073741824))
+        if want_cache and hasattr(mx, "set_cache_limit"):
             mx.set_cache_limit(int(cache_gib * 1073741824))
         # 把 权重 钉 住 (wired) —— macOS 就 不会 压缩 它们.
         # 不 钉 的 话, 一 旦 内存 紧, 权重 被 压缩 → GPU 每次 读 都 要 CPU 解压
