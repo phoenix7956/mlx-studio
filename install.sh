@@ -527,12 +527,21 @@ ENVF="$RUNTIME/env.sh"
   # 两 片 之间 的 冷却 (秒) —— 长批次 用 120: 每 镜 跑 完 让 GPU 空 一会儿,
   # 下 一 镜 的 头 两个 窗口 能 回到 30 秒/步 (实测: 空 150 秒 能 部分 恢复).
   echo "export MLX_VIDEO_COOLDOWN_S=\${MLX_VIDEO_COOLDOWN_S:-120}"
+  # 机器 物理内存 (GiB) —— 下面 的 行数 预算 按 它 选.
+  #   ⚠ 2026-11-30: 模板 里 写 死 的 值 会 和 实机 漂移 (仓库 13500 / 249 部署 13500
+  #   / 本机 11666) —— 一 漂移 就 出 事故, 所以 这里 按 内存 算, 不 写 死.
+  _MEMGIB=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
+  if [ "$_MEMGIB" -ge 120 ]; then _MAXROWS=11666; else _MAXROWS=9000; fi
   # 单个 窗口 的 行数 上限 —— 决定 一个 窗口 出 多少 帧 (行数 = 帧数 × 2016).
-  #   13500 → **39 帧/窗口** (实测 最优 的 单元):
+  #   128G 机器 → 11666 → 22 帧/窗口 (实测 稳 的 单元):
   #     · 39 帧 → 30.2 秒/步 = 0.77 秒/帧/步
   #     · 107 帧 → 153.6 秒/步 = 1.43 秒/帧/步 (attention 是 O(n²) → 大窗口 更 亏)
   #     · 208 帧 (整镜 一个 窗口) → 490 秒/步 = 2.36 秒/帧/步 ❌
-  echo "export MLX_VIDEO_MAX_ROWS=\${MLX_VIDEO_MAX_ROWS:-13500}"
+  #   96G 机器 (249) → 9000 → 22 帧/窗口.
+  #   ⚠ 2026-11-30 事故: 39 帧/窗口 在 96G 机器 上 活跃 就 到 74.7G, 再 加 缓存闸
+  #   40G → 系统 分配 95.2G / 96G → 压缩器 介入 → 每步 31 秒 变 232 秒.
+  #   内存 越 大 → 窗口 可以 越 大; 96G 必须 用 小 窗口.
+  echo "export MLX_VIDEO_MAX_ROWS=\${MLX_VIDEO_MAX_ROWS:-$_MAXROWS}"
   # 每 步 之间 歇 多少 秒 —— **实测 无效, 默认 关**.
   #   当初 想 用 "每步歇 15 秒 让 GPU 一直 留在 boost", 实测 本机/249 都 照样 从
   #   27.6 秒/步 一路 爬 到 234 秒/步. 真正 有效 的 是 **窗口 之间 的 整体 空隙**
@@ -548,14 +557,17 @@ ENVF="$RUNTIME/env.sh"
   # ⚠ 别 给 大: 上限 顶 到 之后 MLX 会 在 eval 内部 批量 dealloc → IOGPU 死等
   #   (249 实测: 68G 上限 → 第 3 个 窗口 就 卡死; 74G + 窗口之间 trim → 正常).
   echo "export MLX_OS_RESERVE_GIB=\${MLX_OS_RESERVE_GIB:-4}"
-  # 缓存闸 —— 40G (必须 **≥ 一个 窗口 的 激活 峰值** ~31G).
+  # 缓存闸 —— 18G (必须 **≥ 一个 窗口 的 激活 峰值**).
   #   · 太 小 (12G): 缓存 装 不 下 激活 峰值 → **每 步 都要 重新 分配/拷贝 buffer**
   #     → 每步 越 跑 越慢 (30 → 49 → 64 秒/步).
   #   · 不限 ("off"): MLX 把 缓存 撑 到 80G (超过 GPU 建议 工作集 77.8G) → 内存
   #     全 被 钉 住 → **GPU 掉到 1/8 速** (探针: 空闲 84 TFLOPS / 撑着 80G 时
   #     只 10.2 TFLOPS) → 每步 185 ~ 230 秒.
   #   40G → wired 64.5G (工作集 以内) + 激活 峰值 装 得 下 → 30.2 秒/步 全平.
-  echo "export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-40}"
+  #   ⚠ 2026-11-30 事故: 40G 在 96G 机器 上 太 大 —— 活跃 54.9G + 缓存 40G ≈ 95G,
+  #   撑 满 物理内存 → 压缩器 介入 → 每步 31 秒 变 232 秒.
+  #   18G (本机 实测 无 churn, 驱动 分配 降到 65.8G) 是 两 台 机器 都 安全 的 值.
+  echo "export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-18}"
   echo "export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-68}"
   # ⚠ 2026-11-30 出片 速度 的 定案 (249 + 本机 实测, 一 镜 从 90 分钟 回到 38 分钟):
   #
@@ -566,14 +578,16 @@ ENVF="$RUNTIME/env.sh"
   #    每 个 block 之后 mx.eval() 会 打断 GPU 流水线; 内存 不 紧张 时 那 是 纯 亏.
   #    (以前 关 掉 会 慢 3-4 倍 —— 那 是 因为 惰性 图 把 50 层 中间量 全 活 到 最后,
   #     撞 上 压缩器; 现在 内存 有 余量 了, 关掉 反而 快.)
-  # 3) 窗口 之间 的 空隙 默认 关 (0) —— 空 150 秒 只 在 "GPU 掉档" 那 个 假设 下
-  #    有 用, 而 实测 (249, 2026-11-30 08:57~09:10) 空 150 秒 之后 下一个 窗口
-  #    第一步 只 从 51 秒 回到 38.7 秒 (没 回到 31.5), 说明 病根 不是 掉档,
-  #    是 **缓存闸** (见 上 面 MLX_CACHE_LIMIT_GIB). 病根 修 好 后 不 需要 空隙.
+  # 3) 窗口 之间 的 空隙 75 秒 —— **保留**, 但 缩 到 75.
+  #    A/B 实测 (本机, 2026-11-30): 空 20 秒 → 下一个 窗口 从 13.8 秒/步 起跑,
+  #    空 150 秒 → 完全 恢复; 空 75 秒 → 19.8 秒/步 (部分 恢复), 但 每 窗口 总时长
+  #    更 短 (232 秒 vs 260 秒). 149/150 秒 虽然 更 恢复, 代价 太 大.
+  #    ⚠ 这 是 GPU 持续满载 掉进 低功耗 态 的 唯一 有效 对策 —— 每 步 歇 (H3M_STEP_GAP_S)
+  #    实测 无效, 冷却 (COOLDOWN_S) 只 管 "每 条 的 第一个 窗口", 窗口 之间 一次 都 不 空.
   echo "export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-1}"
   echo "export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-1}"
   echo "export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-0}"
-  echo "export MLX_VIDEO_WINDOW_IDLE_S=\${MLX_VIDEO_WINDOW_IDLE_S:-0}"
+  echo "export MLX_VIDEO_WINDOW_IDLE_S=\${MLX_VIDEO_WINDOW_IDLE_S:-75}"
   # 一 首 歌 最长 多少 秒 (引擎 硬 上限) —— 128G 机器 给 到 480
   echo "export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}"
 } > "$ENVF"
