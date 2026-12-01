@@ -547,10 +547,10 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #        eval 中途 → IOGPU finalize 死等) → 39 帧 窗口 步时 30.8 → 51.6 → 224 秒.
 #        这 就是 **长批次 越 跑 越慢 的 真凶** (11-30 21:57 "缓存封 8G → 207→166→144
 #        秒" 是 同一个 病). 缓存 封 顶 = 找死.
-#      · MLX 上限 = **GPU 建议 工作集 - 余量** (249: 78-6=72G; 本机 107.5-6=101.5G)
-#        —— 让 MLX 自己 吐 缓存, 别 让 操作系统 去 压 显存.
-#        ⚠ MLX **默认** 上限 = 物理内存 - 6G (249: 90G / 本机 121.6G) —— 比 GPU 工作集
-#        大 十几 G → 不设 上限 = 允许 分配 超 工作集 → macOS 压缩 显存 → 慢 3~4 倍.
+#      · MLX 上限 也 **关** (MLX_MEM_LIMIT_GIB=off) —— 11-30 定案 (实测 31 秒/步 全平):
+#        闸 一 开, MLX 总 量 撞 到 上限 就 必须 **现还 buffer 给 驱动** (dealloc 发生 在
+#        eval 中途 → IOGPU finalize 死等) → 每步 136 秒. 不 开 闸, 分配 量 就 是 实际
+#        需要 的 那 点 (实测 峰值 55G < 工作集 78G) → 撞 不 到 上限 → 不 还 → 不 卡.
 #      · 钉 68G (MLX_WIRED_LIMIT_GIB=68): 权重 常驻 ~48G, 钉住 → 内存 紧 的 时候
 #        操作系统 压 的 是 缓存, 不是 权重 (11-30 实测: 关掉 → 压缩器 10G /
 #        每步 84 秒; 开 着 → 压缩器 0.2G / 31.5 秒).
@@ -566,7 +566,7 @@ export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-1}
 export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}
 export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
 export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
-export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-auto}
+export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-68}
 EOF
 say "环境 文件: $ENVF"
