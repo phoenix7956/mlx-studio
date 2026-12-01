@@ -303,6 +303,26 @@ class Engine:
                 cb(i, dt)
             except Exception:
                 pass
+        # ---- 每 完成 一个 步: 把 缓存 里 的 Metal buffer 当场 还 给 驱动 -----------
+        #   12-01 实测 (249 + 本机): MLX 的 缓存 **每 步 都 在 涨** —— 一个 39 帧
+        #   窗口 就 涨 到 46G → 驱动 一路 顶 到 74G → 机器 只 剩 0.2G 空 + 7~20G
+        #   压缩 → 每步 越 来 越 慢 (31 → 50 → 57 → 225 秒/步; GPU 利用率 1%,
+        #   进程 CPU 0% —— 不 是 算 不动, 是 每步 都 在 等 操作系统 解压).
+        #   这里 是 **一步 刚 eval 完** 的 时刻: Metal 命令 已经 跑完, GPU 空闲
+        #   → 当场 归还 buffer **不会** 卡 IOGPU 的 finalize ioctl
+        #   (卡死 只 会 发生 在 eval **中途** 归还 的 时候).
+        #   ⚠ 开关: **MLX_RELEASE_BUFFERS_STEP=1** (默认 **关** —— 老 行为 保持 不变).
+        #     每 步 都 还 → 下 一 步 要 **重新 分配** 那 几 G 的 buffer (页错误 +
+        #     IOGPU 重新 映射) → 实测 每步 从 31 秒 变 68 秒 (249, 12-01 14:57).
+        #     所以 **只 在 一 条 片子 出完 (GPU 空闲) 时 还** —— server.py 里 那 一 次.
+        #     缓存 在 一个 窗口 内 涨 到 18G 是 可以 接受 的 (实测 窗口 内 31 秒/步 全平).
+        try:
+            import os as _os
+            if _os.environ.get("MLX_RELEASE_BUFFERS_STEP", "0").strip() in ("1", "true", "yes"):
+                import mlx_mem
+                mlx_mem.release_buffers("步 %d 后" % (i + 1))
+        except Exception:
+            pass
 
     def _release_text_encoder(self):
         """文字 塔 用 完 就 放 (下一 条 再 装)."""

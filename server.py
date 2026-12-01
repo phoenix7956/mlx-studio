@@ -559,6 +559,21 @@ class Srv:
             except Exception:
                 from minimax_h3_mlx.media import save_frames,save_wav
                 save_frames(out,res.video); save_wav(out+".wav",res.audio,res.sample_rate); fr=f"file://{out}"
+            # ---- 出完 一 条: 把 缓存 里 的 Metal buffer 当场 还 给 驱动 -------------
+            #   249, 12-01 14:10~14:35 实测: **不还** → MLX 把 释放 掉 的 buffer 全 留在
+            #   缓存 里 → 驱动 一路 涨 到 74G → 96G 的 机 只 剩 0.2G 空 + 7G 压缩 →
+            #   **下一个 窗口 每步 从 31 秒 变 50 秒** (每步 都 在 等 操作系统 解压;
+            #   GPU 利用率 1% / 进程 CPU 0% —— 不 是 算 不动, 是 等 内存).
+            #   当场 还 (先 synchronize → GPU 空闲) → 驱动 回到 ~56G → 系统 有 25G 空
+            #   → 31 秒/步 能 一直 保持.
+            #   ⚠ 开关 MLX_RELEASE_BUFFERS=1 (默认 **关**): 在 eval 中途 还 buffer 会 把
+            #     IOGPU 的 finalize ioctl 卡死; 这里 是 片子 **存完 之后** 做, GPU 空闲.
+            try:
+                import mlx_mem
+                mlx_mem.trim("出片后")
+                mlx_mem.release_buffers("出片后")
+            except Exception:
+                pass
         finally:
             self._video_busy=False
             self.video_lock.release()
