@@ -535,10 +535,18 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      ✅ 2026-12-01 15:21 在 249 实测 (干净机器): 36.6G → 7.4G, 压缩器 只 0.6G,
 #         显存 **没被压** —— 挤缓存 这 一步 是 **必须** 的, 而且 要 在 **装完 模型
 #         立刻** 做 (机器 已经 压缩 过 的 显存, 挤完 也 回 不 来 了).
-#   4) H3M_RELEASE_TE=1 / H3M_RELEASE_VAE=1: 文字塔 / VAE **用完就放** (11-27 原样).
-#      DiT 循环 期间 "MLX 活跃 23.6G" = 塔 (14.2G) + VAE (9.7G) 都 已 下线.
-#      常驻 (RELEASE=0) → 机器 顶 到 93G → 压缩器 接管 → 每步 30 秒 变 115~160 秒
-#      (2026-12-01 15:16 实测: 压缩器 7.2G, step1 76s → step2 82.7s).
+#   4) H3M_RELEASE_TE=0 / H3M_RELEASE_VAE=0: 文字塔 / VAE **常驻, 不 放**.
+#      ⚠⚠ 12-01 定案: "放 掉" 本身 就 是 **死等 的 触发 条件** —— 引擎 自己 的 注释
+#      (engine.py `_release_vae_default`) 就 写 着:
+#         "放 VAE = 把 8.1G 的 Metal buffer 还 给 驱动, 那个 dealloc 在 IOGPU 里
+#          会 挂 住 (iokit_user_client_trap 不 返回), 紧接 着 的 DiT 第一步 就 永远
+#          等 不 到 完成 信号 (GPU 0%, CPU 也 不忙)."
+#      今天 复现 一模一样: 窗口 1 = 31 秒/步 全平, 窗口 2 = 47.8, 窗口 3 = 229
+#      (ioreg "Device Utilization %"=0, 进程 CPU 0.9%) —— 症状 一模一样.
+#      · 11-27 **原样** 就是 常驻: 那 版 引擎 (b8073a2) **根本 没有 释放 机制**
+#        (TE 是 bf16 48.7G, 也 是 常驻), 30 镜 / 3 小时 / 全平.
+#      · 量化 文字塔 (4bit 15G) 出来 后 更 装得 下: DiT 23.5G + 塔 15G + VAE 9.7G
+#        = 48G 常驻 + 激活 ~2~10G + 文件页缓存 7.4G (挤过 的) ≈ 60~70G < 96G.
 #   5) 内存 闸 (2026-12-01 定案): **缓存 不封顶** / **上限 关** / **wired 不钉**.
 #      · 缓存 封顶 / 上限 开 = 找死: MLX 总量 撞 到 上限 就 必须 **现还 buffer 给
 #        驱动** (dealloc 发生 在 eval 中途 → IOGPU finalize 死等) → 每步 51~224 秒.
@@ -546,9 +554,10 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      · wired 钉 68G vs 不钉: 11-30 说 钉 着 好 (压缩器 0.2G / 31.5 秒/步),
 #        但 11-27 那 套 (不钉) 是 **唯一 跑 过 30 镜 / 3 小时 / 全平** 的 配置,
 #        且 12-01 挤 完 缓存 后 压缩器 只 0.6G (不钉 也 够 用) → 取 11-27 原样.
-#   6) MLX_RELEASE_BUFFERS=0 (新增, 默认 关): 出片 后 把 MLX 缓存 还 给 系统.
-#      开着 = 每 条 请求 都 要 把 几十 G 缓存 重 新 分配 一遍 (实测 每步 26.6 → 72.5 秒),
-#      只 在 **完全 不 出片** 的 时候 才 有意义.
+#   6) MLX_RELEASE_BUFFERS=0 (新增, 默认 关): 出片 后 把 MLX 缓存 (46G) 还 给 系统.
+#      ⚠ 同 一 个 病: 每 条 请求 结束 就 **大 dealloc** 一 次 → 下一 条 请求 的
+#      DiT 第一步 死等 (12-01 16:28 实测: 开 着 → 新进程 第一 步 就 139 秒).
+#      每 步 还 (MLX_RELEASE_BUFFERS_STEP=1) 更 糟 (26.6 → 72.5 秒/步).
 #   7) ⚠⚠⚠ 死等 (IOGPU 挂死) —— 比 内存 更 致命 的 一个 状态 (249, 12-01 15:16 复现):
 #      症状: 每步 160~190 秒, 同时 ioreg "Device Utilization %"=0、进程 CPU ~0%
 #            → GPU **完全 没在 算**, 进程 在 等 驱动 (IOGPU finalize 死等).
@@ -561,8 +570,8 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 # ============================================================
 export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-1}
 export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-1}
-export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-1}
-export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-1}
+export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}
+export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
 export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
 export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
