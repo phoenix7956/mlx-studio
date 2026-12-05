@@ -574,10 +574,30 @@ class Srv:
                 mlx_mem.release_buffers("出片后")
             except Exception:
                 pass
+            # ---- 出完 一 条: 卸 掉 **这一段** 的 加载 (下一段 从 干净 状态 开始) ----
+            #   用户 的 要求 (2026-12-06): "出第三段的时候, 第一段的加载就应该卸载".
+            #   软卸 (默认): del 引用 + gc, **不** clear_cache ——
+            #     MLX 把 那些 Metal buffer 留在 缓存 里, 下一段 装 回 来 是 缓存 命中,
+            #     不 碰 驱动 (11-27 出片 的 行为: 3.5~3.9 秒/帧, 连跑 3 小时 不 衰减).
+            #     段 的 权重/激活/塔/VAE 全部 释放 → 显存 占用 **不 逐段 累加**.
+            #   硬卸 (MLX_UNLOAD_SEGMENT_HARD=1): 再 把 buffer 还 给 驱动 (真正 降 RSS),
+            #     但 下一段 要 从 驱动 重新 申请 → 每步 从 27 秒 变 45~200 秒.
+            try:
+                # 默认 跟 环境变量 走; 单 请求 可以 覆盖 (A/B 用).
+                _us = (q.get("unload_segment") or [None])[0]
+                _do_unload = (os.environ.get("MLX_UNLOAD_AFTER_VIDEO","1").strip()
+                              in ("1","true","yes")) if _us is None else (str(_us) in ("1","true","yes"))
+                if _do_unload:
+                    _e=self.engines.get("video")
+                    if _e is not None and hasattr(_e,"unload_segment"):
+                        _e.unload_segment(hard=os.environ.get(
+                            "MLX_UNLOAD_SEGMENT_HARD","0").strip() in ("1","true","yes"))
+            except Exception as e:
+                print("[video] 卸 一段 失败: %r" % (e,),file=sys.stderr,flush=True)
         finally:
             self._video_busy=False
             self.video_lock.release()
-        # 出完不卸 — 只由 置 闲 计 时 器 (30min) 或 手 动 /unload 决 定 卸
+        # 出完 就 卸 (段 间 纪律) —— 置 闲 计 时 器 / 手 动 /unload 仍然 有效.
         self.touch("video")
         with self.metrics_lock:
             self.gen_count+=1; self.gen_bytes+=int(res.video.shape[0])

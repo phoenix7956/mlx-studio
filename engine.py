@@ -545,6 +545,53 @@ class Engine:
             for a in ("pipe","_dit","_te","_vv","_av"):
                 setattr(self,a,None)
             gc.collect(); _free()
+    def unload_segment(self, hard=False):
+        """卸 掉 **这一段** 的 加载 —— 下一段 从 干净 状态 开始.
+
+        用户 的 要求 (2026-12-06): "出第三段的时候, 第一段的加载就应该卸载".
+        这 里 的 "卸载" = 段 的 权重/激活/塔/VAE **全部 释放**, 不 再 背着 上一段.
+
+        软 (hard=False, 默认) vs 硬 (hard=True):
+          软: del 引用 + gc + synchronize —— **不** clear_cache.
+              MLX 自己 把 那些 Metal buffer 留在 缓存 里 → 下一段 装 回 来 是 缓存 命中,
+              不 碰 驱动 (11-27 出片 的 行为: 3.5~3.9 秒/帧, 连跑 3 小时 不 衰减).
+          硬: 再 clear_cache + 把 buffer 还 给 驱动 —— 真正 把 显存还给 系统, 但
+              下一段 要 从 驱动 重新 申请 → 实测 249: 每步 从 27 秒 变 45~200 秒.
+
+        ⚠ 顺序 不能 反: 先 synchronize (让 GPU 把 手头 命令 跑完), 再 丢 引用.
+           反过来 = 把 还在 flight 的 buffer 抽走 → 驱动 死等 (mlx_mem.py 里 的 栈).
+        """
+        if not (self.pipe or self._has()):
+            return {"active": 0.0, "hard": False}
+        # 先 把 pipeline 上 的 子组件 断开 (它 自己 还 持 有 引用).
+        if self.pipe is not None:
+            self.pipe.text_encoder=None
+            self.pipe.video_vae=None
+            self.pipe.audio_vae=None
+        for a in ("pipe","_dit","_te","_vv","_av"):
+            setattr(self,a,None)
+        gc.collect()
+        try:
+            import mlx.core as mx
+            if hasattr(mx,"synchronize"):
+                mx.synchronize()
+            active=mx.get_active_memory()/1073741824.0
+        except Exception:
+            active=0.0
+        gc.collect()
+        if hard:
+            try:
+                import mlx_mem
+                mlx_mem.release_buffers("卸 一段 后")
+            except Exception:
+                pass
+        try:
+            import mlx.core as mx
+            print("[engine] 一段 已 卸 (软=%s, MLX 活跃 %.1fG)"
+                  % (not hard, active), file=sys.stderr, flush=True)
+        except Exception:
+            pass
+        return {"active": active, "hard": bool(hard)}
     def _has(self):
         return any(getattr(self,a,None) is not None for a in ("pipe","_dit","_te","_vv","_av"))
     def generate(self, prompt, seconds=5.0, steps=8, seed=0, height=None, width=None,

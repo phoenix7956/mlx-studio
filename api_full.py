@@ -2633,7 +2633,15 @@ def video_generations(srv, h, b):
         # fast = 快速 档: 步数 减半 (自研 内核 的 语义, 真的 会 少 跑 几步)
         steps = max(4, steps // 2)
     if num_frames:
-        sec = max(1.0, min(15.0, num_frames / 25.0))
+        # 帧数 → 秒 (H3 的 FPS = 24, 见 port_minimax_h3_mlx/packing.py).
+        #
+        # ⚠ 2026-12-06: 下限 原来 是 **1.0 秒** —— 客户端 只要 18 帧, 也 被 顶成
+        #   24 帧, 再 被 VAE 的 17n+5 网格 向上 吸附成 **39 帧** (13439 行).
+        #   39 帧 的 激活 峰值 ~60G, 加 权重 23G → 超过 GPU 建议 工作集 (77.8G)
+        #   → macOS 压缩显存 → 每步 从 27 秒 爬到 45~200 秒, 而且 **逐段恶化**.
+        #   按 请求 的 帧数 给 秒: 18 帧 → 22 帧 (6550 行) —— 小窗口 才 是 快 的.
+        #   (旧 公式 还 用 了 25 当 FPS, 跟 实际 的 24 差 4%, 顺手 修掉.)
+        sec = max(0.2, min(15.0, num_frames / 24.0))
     fr = srv.free_gib()
     if fr is not None and fr < srv.MIN_FREE_GIB:
         err(h, 503, "not enough free memory: %.0f GiB < %d GiB (unload a media model first)"
@@ -2643,6 +2651,13 @@ def video_generations(srv, h, b):
     def work():
         q = {"prompt": [prompt], "sec": [str(sec)], "steps": [str(steps)],
              "seed": [str(seed)]}
+        # 段 间 卸载: 单 请求 覆盖 (默认 跟 MLX_UNLOAD_AFTER_VIDEO 一样).
+        #   客户端 在 一 段 (镜头) 出完 时 传 unload_segment=1 → 服务端 卸 掉 这段 的
+        #   加载 → 下一段 从 干净 状态 开始 (用户 的 要求: "出第三段的时候,
+        #   第一段的加载就应该卸载").
+        _us = b.get("unload_segment")
+        if _us is not None:
+            q["unload_segment"] = ["1" if bool(_us) else "0"]
         if chain_windows and chain_windows > 1:
             q["chain_windows"] = [str(chain_windows)]
         if chain_prompts:
