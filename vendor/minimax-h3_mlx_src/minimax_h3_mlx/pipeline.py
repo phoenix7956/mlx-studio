@@ -21,6 +21,7 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+from mlx.utils import tree_flatten
 
 from .adaln import ModulationCache, drop_adaln_weights
 from .config import PipelineConfig
@@ -447,6 +448,26 @@ class MiniMaxH3Pipeline:
 
     # -- decoding -----------------------------------------------------------------------------
 
+    @staticmethod
+    def _vae_dtype(vae) -> mx.Dtype:
+        """The dtype a VAE's activations should run in — the dtype of its own weights.
+
+        The video/audio VAEs ship in float32 upstream, but a float16 copy of the weights is a
+        legitimate deployment of the same module: the convolutions, the group norms and the ViT
+        decoder are all dtype-agnostic, and the norms compute their statistics in float32
+        regardless (see ``video_vae.ViTBlock``), so the numerics are unchanged.
+
+        It has to be read off the weights rather than hardcoded, because MLX **promotes** a mixed
+        dtype operation to float32: ``mx.conv3d`` with float16 weights and a float32 input
+        returns float32, so a hardcoded float32 latent silently upcasts every weight back up and
+        the float16 copy buys nothing. Casting the latent to the weights' own dtype keeps the
+        whole decode in float16.
+        """
+        for _, value in tree_flatten(vae.parameters()):
+            if value.dtype in (mx.float16, mx.bfloat16, mx.float32):
+                return value.dtype
+        return mx.float32
+
     def _decode_video(self, rows, num_latent_frames, latent_height, latent_width) -> np.ndarray:
         cfg = self.video_vae.config
         latents = unpatchify_video_tokens(
@@ -456,7 +477,7 @@ class MiniMaxH3Pipeline:
         std = mx.array(np.array(cfg.latents_std, np.float32)).reshape(1, -1, 1, 1, 1)
         latents = latents * std + mean
 
-        frames = np.array(self.video_vae.decode(latents.astype(mx.float32)))
+        frames = np.array(self.video_vae.decode(latents.astype(self._vae_dtype(self.video_vae))))
         # The VAE decodes into ImageNet-normalized RGB over a [0, 1] base range.
         pixel_mean = np.array(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1, 1)
         pixel_std = np.array(PIXEL_STD, np.float32).reshape(1, 3, 1, 1, 1)
@@ -470,5 +491,5 @@ class MiniMaxH3Pipeline:
         mean = mx.array(np.array(cfg.latents_mean, np.float32)).reshape(1, -1, 1)
         std = mx.array(np.array(cfg.latents_std, np.float32)).reshape(1, -1, 1)
         latents = latents * std + mean
-        waveform = np.array(self.audio_vae.decode(latents.astype(mx.float32)))
+        waveform = np.array(self.audio_vae.decode(latents.astype(self._vae_dtype(self.audio_vae))))
         return waveform[:, 0, :].astype(np.float32)  # (2, samples), one row per stereo channel

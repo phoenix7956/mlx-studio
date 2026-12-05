@@ -508,7 +508,7 @@ export H3M_PORT_DIR="$HOME/.ours/vendor/minimax-h3_mlx_src"
 export H3M_KREA_DIR="$HOME/.ours/vendor/krea2_engine_src"
 export H3M_KREA_DIR_W="$HOME/.ours/models/Krea-2-Turbo-MLX-Serve-mixed-4-8"
 export H3M_MLX_ROOT="$H3_ROOT"
-export H3M_QUANT_DIR="$HOME/.ours/quant/h3-mlx-4bit"
+export H3M_QUANT_DIR="$HOME/.ours/quant/h3-mlx-4bit-v2"
 export PATH="/opt/homebrew/bin:$HOME/.ours/bin:/usr/local/bin:\$PATH"
 export MLX_NODE_ROLE=local
 export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}
@@ -554,7 +554,7 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      · wired 钉 68G vs 不钉: 11-30 说 钉 着 好 (压缩器 0.2G / 31.5 秒/步),
 #        但 11-27 那 套 (不钉) 是 **唯一 跑 过 30 镜 / 3 小时 / 全平** 的 配置,
 #        且 12-01 挤 完 缓存 后 压缩器 只 0.6G (不钉 也 够 用) → 取 11-27 原样.
-#   6) MLX_RELEASE_BUFFERS=0 (新增, 默认 关): 出片 后 把 MLX 缓存 (46G) 还 给 系统.
+#   6) MLX_RELEASE_BUFFERS=1: 出片 后 把 MLX 缓存 还 给 系统 (默认 开).
 #      ⚠ 同 一 个 病: 每 条 请求 结束 就 **大 dealloc** 一 次 → 下一 条 请求 的
 #      DiT 第一步 死等 (12-01 16:28 实测: 开 着 → 新进程 第一 步 就 139 秒).
 #      每 步 还 (MLX_RELEASE_BUFFERS_STEP=1) 更 糟 (26.6 → 72.5 秒/步).
@@ -570,12 +570,17 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 # ============================================================
 export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-1}
 export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-1}
+# 2026-12-06: 权重 走 内存 (顺序读 + F_NOCACHE) —— 文件页缓存 里 不留 第二 份 权重.
+#   F_NOCACHE 只 对 顺序读 有效; mlx 读 safetensors 是 跳跃读, 所以 只能 自己
+#   顺序 读 进 内存 再 喂 给 mlx (见 vendor/minimax-h3_mlx_src/minimax_h3_mlx/mlx_io.py).
+#   实测 (249): 顺序读 + F_NOCACHE -> 文件页缓存 +0.00 GB; 跳跃读 -> +4.61 GB.
+export H3M_NOCACHE_MODE=\${H3M_NOCACHE_MODE:-ram}
 export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}
 export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
 export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
 export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
-export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-0}
+export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-1}
 EOF
 say "环境 文件: $ENVF"
 say "环境 文件: $ENVF"

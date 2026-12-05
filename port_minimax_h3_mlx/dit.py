@@ -26,11 +26,36 @@ from the two input patch projections, the per-row AdaLN modality tag, and the tw
 from __future__ import annotations
 
 import math
+import os
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from .config import MODALITY_NUM, DiTConfig
+
+
+def _block_eval_enabled() -> bool:
+    """每 个 block 之后 要 不 要 立刻 求值.
+
+    ⚠ 这是 **长片 出片 的 头号 性能/内存 问题** (249, 2026-11-28 实测):
+       DiT 前向 是 **惰性** 的 —— 50 个 block 的 中间量 (每 block 几个 G:
+       qkv 640MB + mlp 的 [gate;value] 850MB + 各种 160MB 的 激活)
+       会 **一起 活 到 最后 一次 mx.eval** 才 释放.
+       14,853 行 的 5 秒片: 活 激活 峰值 **几十 G** → 96G 的 机 被 macOS
+       **压缩器** 接管 → 每 一步 的 权重/激活 读取 都 要 CPU 解压 →
+       **每 步 从 34 秒 变 204 秒** (6 倍), 而且 回 不 来.
+
+       逐 block 求值 之后: 活 激活 只 剩 **一个 block** 的 量 (~2G),
+       压缩器 不 再 介入, 每 步 **54 秒** (同 一 台 机, 同 一 时刻).
+       对照 实测: 逐 block 求值 54.3/53.1/53.6 秒 vs 不求值 163.8/204.4 秒.
+
+    H3M_BLOCK_EVAL=0 可以 关 掉 (老 行为) —— 但 那 是 **慢 3-4 倍 且 会 把 机器
+    推进 压缩器** 的 老 行为.
+    """
+    v = os.environ.get("H3M_BLOCK_EVAL", "").strip()
+    if v:
+        return v not in ("0", "false", "no")
+    return True
 
 
 def param_dtype(layer: nn.Module) -> mx.Dtype:
@@ -388,11 +413,15 @@ class MiniMaxH3DiT(nn.Module):
         #    carry tag -1 and must not index backwards. They never reach the outputs.
         adaln_indices = timestep_indices * MODALITY_NUM + mx.maximum(token_tags, 0)
 
+        block_eval = _block_eval_enabled()
         for i, block in enumerate(self.blocks):
             modulation = (
                 modulation_cache.get(i) if modulation_cache is not None else block.adaln_proj(temb)
             )
             x = block(x, modulation, adaln_indices, rotary, mask)
+            # ⚠ 立刻 求值 —— 别 让 50 个 block 的 中间量 一起 活 到 最后 (见 _block_eval_enabled).
+            if block_eval:
+                mx.eval(x)
 
         # 4. Both heads run over every row, then each modality's rows are selected.
         x = self.final_layer.norm_out(x, temb, timestep_indices)
