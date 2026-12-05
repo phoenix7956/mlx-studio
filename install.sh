@@ -554,10 +554,14 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      · wired 钉 68G vs 不钉: 11-30 说 钉 着 好 (压缩器 0.2G / 31.5 秒/步),
 #        但 11-27 那 套 (不钉) 是 **唯一 跑 过 30 镜 / 3 小时 / 全平** 的 配置,
 #        且 12-01 挤 完 缓存 后 压缩器 只 0.6G (不钉 也 够 用) → 取 11-27 原样.
-#   6) MLX_RELEASE_BUFFERS=1: 出片 后 把 MLX 缓存 还 给 系统 (默认 开).
-#      ⚠ 同 一 个 病: 每 条 请求 结束 就 **大 dealloc** 一 次 → 下一 条 请求 的
-#      DiT 第一步 死等 (12-01 16:28 实测: 开 着 → 新进程 第一 步 就 139 秒).
-#      每 步 还 (MLX_RELEASE_BUFFERS_STEP=1) 更 糟 (26.6 → 72.5 秒/步).
+#   6) MLX_RELEASE_BUFFERS=0 (12-06 定案, **默认 关**): 出片 后 **不** 把 MLX 缓存
+#      当场 还 给 驱动.
+#      · 开 着 (每 条 请求 结束 就 大 dealloc 一次) → 下一 条 要 从 驱动 重新 映射
+#        → 实测 每步 16.2 → 26.4 → 28 → 41.5 秒 (12-06 249 实测, 越 跑 越 慢),
+#        而且 还 buffer 的 时刻 可能 正在 eval → IOGPU finalize 死等.
+#      · 关 着 → 下一段 装 回 来 是 缓存 命中 (不 碰 驱动) → 步时 平.
+#      · 缓存 不会 无限 涨: 段 间 卸载 (下面 MLX_UNLOAD_AFTER_VIDEO) 把 段 的
+#        张量 全 释放, 缓存 复用 同一批 buffer, 峰值 不 翻倍 (实测 峰值 70G 不变).
 #   7) ⚠⚠⚠ 死等 (IOGPU 挂死) —— 比 内存 更 致命 的 一个 状态 (249, 12-01 15:16 复现):
 #      症状: 每步 160~190 秒, 同时 ioreg "Device Utilization %"=0、进程 CPU ~0%
 #            → GPU **完全 没在 算**, 进程 在 等 驱动 (IOGPU finalize 死等).
@@ -580,15 +584,18 @@ export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
 export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
 export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
-export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-1}
+export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-0}
 # 2026-12-06 补充 (见 上 面 6)~9) 条):
 #   · 段 间 卸载 (默认 开; 单 请求 可 用 unload_segment 字段 覆盖).
 #     软卸 = del 引用 + gc, **不** clear_cache → MLX 把 buffer 留在 缓存 里,
 #     下一段 装 回 来 是 缓存 命中 (不 碰 驱动, 不 触发 IOGPU 死等).
 #     硬卸 (MLX_UNLOAD_SEGMENT_HARD=1) = 再 把 buffer 还 给 驱动 —— ⚠ 紧接 着 的
 #     36G 权重 装载 会 死等 (engine.load() 里 写 着 这 个 坑).
-#   · MLX_RELEASE_BUFFERS 必须 =1: 关 掉 → 缓存 每步 涨 ~5G, 一个 22 帧 窗口 就 把
-#     Metal 分配 顶到 72.4G (工作集 78G) → 驱动 拿 不 到 新 显存 → 每步 100~123 秒.
+#   · 段 间 卸载 = **每 段 都 卸** (用户 的 要求: 出第三段 的 时候, 第一段 的 加载
+#     就 应该 已经 卸载). 客户端 每 段 结束 都 传 unload_segment=1 → 服务端 把 这段
+#     的 权重/塔/VAE 全部 del + gc (软卸, 不 clear_cache) → 出下一段 时, 上一段 的
+#     加载 已经 不在 内存 里 (段 的 激活/条件态 不 再 逐段 累积 → 每步 不 再
+#     16→25→45→96→119 秒 那样 爬).
 #   · stdout 写 文件 是 块缓冲 (4KB) → 步时 日志 滞后 好几十步 → 客户端 的 卡死检测
 #     会 误杀 健康 的 请求 (12-06 实测 误杀 一次).
 export MLX_UNLOAD_AFTER_VIDEO=\${MLX_UNLOAD_AFTER_VIDEO:-1}

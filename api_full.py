@@ -2658,6 +2658,12 @@ def video_generations(srv, h, b):
         _us = b.get("unload_segment")
         if _us is not None:
             q["unload_segment"] = ["1" if bool(_us) else "0"]
+        # clear_cache: 出完 这条 要 不 要 把 MLX 缓存 还给 驱动 (默认 跟 环境变量).
+        #   1 = 还 (下一个 请求 的 头 一步 要 从 驱动 重新 映射 → 慢);
+        #   0 = 留着 (下一条 装回 来 是 缓存 命中 → 快). 峰值 一样 (缓存 会 复用).
+        _cc = b.get("clear_cache")
+        if _cc is not None:
+            q["clear_cache"] = ["1" if bool(_cc) else "0"]
         if chain_windows and chain_windows > 1:
             q["chain_windows"] = [str(chain_windows)]
         if chain_prompts:

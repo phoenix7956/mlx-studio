@@ -559,29 +559,16 @@ class Srv:
             except Exception:
                 from minimax_h3_mlx.media import save_frames,save_wav
                 save_frames(out,res.video); save_wav(out+".wav",res.audio,res.sample_rate); fr=f"file://{out}"
-            # ---- 出完 一 条: 把 缓存 里 的 Metal buffer 当场 还 给 驱动 -------------
-            #   249, 12-01 14:10~14:35 实测: **不还** → MLX 把 释放 掉 的 buffer 全 留在
-            #   缓存 里 → 驱动 一路 涨 到 74G → 96G 的 机 只 剩 0.2G 空 + 7G 压缩 →
-            #   **下一个 窗口 每步 从 31 秒 变 50 秒** (每步 都 在 等 操作系统 解压;
-            #   GPU 利用率 1% / 进程 CPU 0% —— 不 是 算 不动, 是 等 内存).
-            #   当场 还 (先 synchronize → GPU 空闲) → 驱动 回到 ~56G → 系统 有 25G 空
-            #   → 31 秒/步 能 一直 保持.
-            #   ⚠ 开关 MLX_RELEASE_BUFFERS=1 (默认 **关**): 在 eval 中途 还 buffer 会 把
-            #     IOGPU 的 finalize ioctl 卡死; 这里 是 片子 **存完 之后** 做, GPU 空闲.
-            try:
-                import mlx_mem
-                mlx_mem.trim("出片后")
-                mlx_mem.release_buffers("出片后")
-            except Exception:
-                pass
             # ---- 出完 一 条: 卸 掉 **这一段** 的 加载 (下一段 从 干净 状态 开始) ----
             #   用户 的 要求 (2026-12-06): "出第三段的时候, 第一段的加载就应该卸载".
-            #   软卸 (默认): del 引用 + gc, **不** clear_cache ——
-            #     MLX 把 那些 Metal buffer 留在 缓存 里, 下一段 装 回 来 是 缓存 命中,
-            #     不 碰 驱动 (11-27 出片 的 行为: 3.5~3.9 秒/帧, 连跑 3 小时 不 衰减).
-            #     段 的 权重/激活/塔/VAE 全部 释放 → 显存 占用 **不 逐段 累加**.
-            #   硬卸 (MLX_UNLOAD_SEGMENT_HARD=1): 再 把 buffer 还 给 驱动 (真正 降 RSS),
-            #     但 下一段 要 从 驱动 重新 申请 → 每步 从 27 秒 变 45~200 秒.
+            #   ⚠⚠ 顺序 (12-06 实测, 改 过来 的): **先 卸, 再 还 缓存**.
+            #     先 还 缓存 → 模型 还 活着 (38G 在 驱动) → 下一段 装载 时
+            #     RAM 里 36G + 驱动 里 38G 同时 在 → 峰值 撞 78G 工作集 →
+            #     压缩器 涨 到 6.8G → 每步 37.5 → 101.3 秒 (12-06 04:38 实测).
+            #     先 卸 (模型 全 释放) → 再 还 → 驱动 回到 ~5G → 下一段 装载 时
+            #     只 有 RAM 里 那 一份 → 峰值 不 撞 工作集 → 步时 平.
+            #   软卸 (hard=False): del 引用 + gc + synchronize —— 模型 对象 不 留.
+            #   硬卸 (hard=True): 再 把 MLX 缓存 里 的 Metal buffer 当场 还 给 驱动.
             try:
                 # 默认 跟 环境变量 走; 单 请求 可以 覆盖 (A/B 用).
                 _us = (q.get("unload_segment") or [None])[0]
@@ -594,6 +581,28 @@ class Srv:
                             "MLX_UNLOAD_SEGMENT_HARD","0").strip() in ("1","true","yes"))
             except Exception as e:
                 print("[video] 卸 一段 失败: %r" % (e,),file=sys.stderr,flush=True)
+            # ---- 出完 一 条: 把 缓存 里 的 Metal buffer 当场 还 给 驱动 -------------
+            #   249, 12-01 14:10~14:35 实测: **不还** → MLX 把 释放 掉 的 buffer 全 留在
+            #   缓存 里 → 驱动 一路 涨 到 74G → 96G 的 机 只 剩 0.2G 空 + 7G 压缩 →
+            #   **下一个 窗口 每步 从 31 秒 变 50 秒** (每步 都 在 等 操作系统 解压;
+            #   GPU 利用率 1% / 进程 CPU 0% —— 不 是 算 不动, 是 等 内存).
+            #   当场 还 (先 synchronize → GPU 空闲) → 驱动 回到 ~56G → 系统 有 25G 空
+            #   → 31 秒/步 能 一直 保持.
+            #   ⚠ 只 在 片子 **存完 之后** 做 (GPU 空闲) —— eval 中途 还 buffer 会 把
+            #     IOGPU 的 finalize ioctl 卡死.
+            try:
+                # clear_cache 开关: 默认 **关**; 单 请求 可 覆盖 (A/B 用).
+                #   1 = 出完 就 还 给 驱动 (段 间 卸载 必须 配 它, 见 上 面 的 顺序 说明)
+                #   0 = 缓存 留着 (下一条 装回 来 是 缓存 命中, 快, 但 驱动 侧 会 累积)
+                _cc=(q.get("clear_cache") or [None])[0]
+                _rel = (os.environ.get("MLX_RELEASE_BUFFERS","0").strip()
+                        in ("1","true","yes")) if _cc is None else (str(_cc) in ("1","true","yes"))
+                import mlx_mem
+                mlx_mem.set_release_after_video(_rel)
+                mlx_mem.trim("出片后")
+                mlx_mem.release_buffers("出片后")
+            except Exception:
+                pass
         finally:
             self._video_busy=False
             self.video_lock.release()

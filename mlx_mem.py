@@ -691,6 +691,31 @@ def sync():
         pass
 
 
+_RELEASE_AFTER_VIDEO = [False]
+
+
+def set_release_after_video(on):
+    """单 请求 开关: 出完 一条 片子 之后 要 不 要 把 缓存 还 给 驱动.
+
+    为什么 需要 它 (249, 2026-12-06 实测):
+        段 间 卸载 (每 段 结束 都 把 模型 del 掉) 只 解决 "模型 对象" 不 累积,
+        **不** 解决 "Metal buffer 缓存" 累积 —— 释放 掉 的 buffer 赖 在 MLX 缓存 里,
+        驱动 侧 的 分配 一路 涨 (74.3G → 77.1G), 撞 上 78G 的 建议 工作集 →
+        macOS 开始 压缩 显存 (压缩器 0.4G → 6.8G) → 每步 37.5 → 101.3 秒.
+        所以 段 之间 必须 把 buffer **还 给 驱动** (清缓存), 让 下一段 装载 时
+        机器 上 只 有 "半 套" 权重 (RAM 里 那 份 + 驱动 里 那 份) → 峰值 不 撞 工作集.
+
+    ⚠ 只 对 tag=="出片后" 生效 (GPU 已经 排空 的 那个调用点). eval 中途 的
+      那些 调用点 (放 文字塔 后 等) 不 受 影响 —— 那 里 还 buffer 会 卡 IOGPU.
+    """
+    _RELEASE_AFTER_VIDEO[0] = bool(on)
+    return _RELEASE_AFTER_VIDEO[0]
+
+
+def _release_after_video():
+    return _RELEASE_AFTER_VIDEO[0]
+
+
 def release_buffers(tag=""):
     """把 MLX **缓存 里 的 Metal buffer** 真正 还 给 驱动 —— 要 在 GPU 空闲 时 做.
 
@@ -719,7 +744,28 @@ def release_buffers(tag=""):
     #   放 文字塔 / VAE 靠 的是 "del 引用 + gc" (engine.py 里 的 _free 之前 那 一步),
     #   **不 需要** 这 个 clear_cache —— 实测 249 放 掉 之后 31.5 秒/步, 稳.
     #   要 恢复 老 行为: MLX_RELEASE_BUFFERS=1
-    if os.environ.get("MLX_RELEASE_BUFFERS", "0").strip() in ("0", "false", "no"):
+    #
+    # ⚠ 2026-12-06 修正: 之前 (12-05 Marvis 版) 有 一 条 "除非 全局 开,
+    #   只 放行 tag=='出片后'" 的 例外 —— 结果 是 **每 条 片子 存完 就 清 32G 缓存**,
+    #   下一 段 要 从 驱动 重新 映射 → 步时 13.3 → 15.9 → 17.1 → 26.4 → 41.5 秒
+    #   越 跑 越 慢 (249 实测). 现在 的 规矩:
+    #     · 开关 **没设**       → 保留 老 行为 (只 "出片后" 还; 别的 tag 跳过)
+    #     · 开关 =1           → 一律 还
+    #     · 开关 =0 (明确 关) → **谁 都 不 还** ← 出片 走 这 条
+    #   (出片 服务端 按 单 请求 的 clear_cache 字段 改 这个 开关:
+    #    clear_cache=0 → 关 上 → 缓存 留着 给 下一段 复用 → 步时 平.)
+    _env = os.environ.get("MLX_RELEASE_BUFFERS")
+    if _env is None:
+        _relall = False
+        _allow_tag = (tag == "出片后")
+    else:
+        _relall = _env.strip() not in ("0", "false", "no")
+        _allow_tag = False
+    # 单 请求 开关 (出片 服务端 按 请求 的 clear_cache 字段 调):
+    #   只 影响 tag=="出片后" (GPU 空闲 的 那个 调用点) —— eval 中途 的 那些
+    #   调用点 (放 文字塔 后 等) 永远 不 受 影响 (那 里 还 buffer 会 卡 IOGPU).
+    _want = _relall or _allow_tag or (tag == "出片后" and _release_after_video())
+    if not _want:
         return {"freed_gib": 0.0, "skipped": True}
     try:
         import mlx.core as mx
