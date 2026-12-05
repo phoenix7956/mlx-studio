@@ -716,7 +716,7 @@ def _release_after_video():
     return _RELEASE_AFTER_VIDEO[0]
 
 
-def release_buffers(tag=""):
+def release_buffers(tag="", force=False):
     """把 MLX **缓存 里 的 Metal buffer** 真正 还 给 驱动 —— 要 在 GPU 空闲 时 做.
 
     为什么 必须 单独 做 (249, 2026-11-28, 原生 栈 取证):
@@ -764,7 +764,11 @@ def release_buffers(tag=""):
     # 单 请求 开关 (出片 服务端 按 请求 的 clear_cache 字段 调):
     #   只 影响 tag=="出片后" (GPU 空闲 的 那个 调用点) —— eval 中途 的 那些
     #   调用点 (放 文字塔 后 等) 永远 不 受 影响 (那 里 还 buffer 会 卡 IOGPU).
-    _want = _relall or _allow_tag or (tag == "出片后" and _release_after_video())
+    # force=True: 调用方 明确 要求 当场 还 (池 模式 的 段间卸载 —— 段 的 临时 态
+    #   必须 真的 回 给 驱动, 否则 MLX 缓存 一路 涨: 实测 一段 就 涨 到 38.1G,
+    #   活跃 43.2G + 缓存 38.1G = 驱动 侧 89~96G → 超 78G 工作集 → 压缩器 → 每步 越 越 慢).
+    #   这个 调用点 在 GPU 排空 之后 (片子 存完 / 段 结束), 不 在 eval 中途 → 安全.
+    _want = force or _relall or _allow_tag or (tag == "出片后" and _release_after_video())
     if not _want:
         return {"freed_gib": 0.0, "skipped": True}
     try:
@@ -868,7 +872,13 @@ def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
     if not want_mem:
         # 缓存 上限 默认 **跟 内存 上限 一致** (MLX 文档). 内存闸 关了 → 缓存闸 也 一起 关,
         # 否则 会 误 设 成 8G (比 默认 严) —— 反而 又 逼 出 dealloc.
-        want_cache = False
+        # ⚠ 但 **显式 指定 了** 缓存 上限 (MLX_CACHE_LIMIT_GIB=数字) 时, 照 办:
+        #   内存闸 关着 (用 MLX 的 默认 内存上限 = 物理内存 的 75%) + 缓存 闸 开着
+        #   → 总 量 被 内存 上限 挡, 缓存 又 有 自己 的 上限 → 这 才 是 我们 要 的
+        #   "活跃 43G + 缓存 ≤16G = 59G < 77.8G 工作集" (249).
+        _ck, _cv = _limit_env("MLX_CACHE_LIMIT_GIB")
+        if not (_ck == "num" and _cv and _cv > 0):
+            want_cache = False
     if not want_mem:
         mem_gib = 0.0
     if not want_cache:

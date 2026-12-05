@@ -575,13 +575,12 @@ export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-1}
 #   F_NOCACHE 只 对 顺序读 有效; mlx 读 safetensors 是 跳跃读, 所以 只能 自己
 #   顺序 读 进 内存 再 喂 给 mlx (见 vendor/minimax-h3_mlx_src/minimax_h3_mlx/mlx_io.py).
 #   实测 (249): 顺序读 + F_NOCACHE -> 文件页缓存 +0.00 GB; 跳跃读 -> +4.61 GB.
-# 2026-12-06 05:48 改: **fd** (把 fd 直接 给 mlx, fd 上 设 F_NOCACHE), 不 再 是 ram.
-#   ram 模式 会 把 整个 权重 文件 顺序读 进 RAM 再 喂 mlx → **装载 时 RAM 里 多 一 份
-#   36G** (RAM 36G + GPU 38G + 系统 8G = 82G, 96G 的 机 只 剩 14G 空) → 内核 开始
-#   压缩/换页 → 每步 16 → 27 → 122 秒 (249, 12-06 04:38~05:42 实测).
-#   fd 模式 没有 那 一 份 RAM 副本, 权重 留在 文件页缓存 (干净页, 内核 有压力 自己回收),
-#   下一段 装载 还是 页缓存 命中 (快).
-export H3M_NOCACHE_MODE=\${H3M_NOCACHE_MODE:-fd}
+# 2026-12-06 06:5x 定案 (本机 6 段 连续 实测): **ram** (顺序读 + F_NOCACHE).
+#   ⚠ fd 模式 (把 fd 直接 给 mlx) **不 行**: F_NOCACHE 对 跳跃读 无效 → 39G 权重 全 留 在
+#     文件页缓存 → 内存 里 两份 权重 (39G 页缓存 + 43G 活跃) → 驱动 侧 89~96G → 超 工作集.
+#   ram 模式 的 那 一 份 RAM 缓冲 是 **临时 的** (喂 完 mlx 立刻 放, 见 mlx_io.py
+#   的 _RamFile.release) → 装载 峰值 = MLX 那 一 份 (43G) + 一个 分片 (≤10.4G) ≈ 50G.
+export H3M_NOCACHE_MODE=\${H3M_NOCACHE_MODE:-ram}
 # 2026-12-06 05:48 改: **0** —— 不 再 "分配 30~48G 脏页" 去 挤 文件页缓存.
 #   那 一 步 本身 就 是 把 机器 推进 压缩器 的 那 一 推 (249 实测: 分配 30G 只 挤掉 1.4G).
 export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-0}
@@ -591,6 +590,8 @@ export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
 export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
 export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-0}
+export H3M_SEGMENT_POOL=\${H3M_SEGMENT_POOL:-pool}
+export H3M_POOL_KEEP_CACHE=\${H3M_POOL_KEEP_CACHE:-0}
 # 2026-12-06 补充 (见 上 面 6)~9) 条):
 #   · 段 间 卸载 (默认 开; 单 请求 可 用 unload_segment 字段 覆盖).
 #     软卸 = del 引用 + gc, **不** clear_cache → MLX 把 buffer 留在 缓存 里,
