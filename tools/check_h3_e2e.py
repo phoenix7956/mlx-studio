@@ -76,6 +76,13 @@ def main():
     print("[e2e] 装 好 (%.0f 秒) | 活跃 %.1f GB | 缓存 %.1f GB"
           % (time.time() - t0, mx.get_active_memory() / 2**30, mx.get_cache_memory() / 2**30), flush=True)
 
+    def _watch(i, dt):
+        print("  步 %d/%d  %5.1fs | 活跃 %.1fG | 缓存 %.1fG"
+              % (i + 1, args.steps, dt, mx.get_active_memory() / 2**30,
+                 mx.get_cache_memory() / 2**30), flush=True)
+
+    eng.on_step_done = _watch
+
     images = []
     if args.image:
         from PIL import Image
