@@ -581,6 +581,19 @@ export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
 export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
 export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-1}
+# 2026-12-06 补充 (见 上 面 6)~9) 条):
+#   · 段 间 卸载 (默认 开; 单 请求 可 用 unload_segment 字段 覆盖).
+#     软卸 = del 引用 + gc, **不** clear_cache → MLX 把 buffer 留在 缓存 里,
+#     下一段 装 回 来 是 缓存 命中 (不 碰 驱动, 不 触发 IOGPU 死等).
+#     硬卸 (MLX_UNLOAD_SEGMENT_HARD=1) = 再 把 buffer 还 给 驱动 —— ⚠ 紧接 着 的
+#     36G 权重 装载 会 死等 (engine.load() 里 写 着 这 个 坑).
+#   · MLX_RELEASE_BUFFERS 必须 =1: 关 掉 → 缓存 每步 涨 ~5G, 一个 22 帧 窗口 就 把
+#     Metal 分配 顶到 72.4G (工作集 78G) → 驱动 拿 不 到 新 显存 → 每步 100~123 秒.
+#   · stdout 写 文件 是 块缓冲 (4KB) → 步时 日志 滞后 好几十步 → 客户端 的 卡死检测
+#     会 误杀 健康 的 请求 (12-06 实测 误杀 一次).
+export MLX_UNLOAD_AFTER_VIDEO=\${MLX_UNLOAD_AFTER_VIDEO:-1}
+export MLX_UNLOAD_SEGMENT_HARD=\${MLX_UNLOAD_SEGMENT_HARD:-0}
+export PYTHONUNBUFFERED=1
 EOF
 say "环境 文件: $ENVF"
 say "环境 文件: $ENVF"
