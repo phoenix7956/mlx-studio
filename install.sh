@@ -526,15 +526,13 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      一个 block (~2G), 而不是 50 个 block 的 中间量 (~82G).
 #      关 掉 = 慢 3~4 倍 + 把 机器 推进 压缩器 (每步 34 秒 → 204 秒).
 #      ⚠ 11-30 回滚 时 误 把它 设 成 0 —— 那 等于 关 掉 内存 墙 的 唯一 解药.
-#   3) H3M_PURGE_FILE_CACHE=1: 装完 模型 **把 文件页缓存 挤掉** (mlx_mem.purge_file_cache,
-#      不 需要 root, 分 2G 一步 制造 压力, 内核 回收 干净 文件页 1:1).
-#      ⚠⚠ 这 是 整 条 链 的 病根:
-#         MLX 装 权重 = 拷进 Metal buffer (44G) + 权重 文件 赖 在 文件页缓存 (38G)
-#         = 82G / 96G → macOS 只好 压缩 显存 (压缩器 涨 到 10G) → 权重 被 压 →
-#         GPU 每 读 一次 权重要 CPU 解压 → 每步 30 秒 变 111~207 秒.
-#      ✅ 2026-12-01 15:21 在 249 实测 (干净机器): 36.6G → 7.4G, 压缩器 只 0.6G,
-#         显存 **没被压** —— 挤缓存 这 一步 是 **必须** 的, 而且 要 在 **装完 模型
-#         立刻** 做 (机器 已经 压缩 过 的 显存, 挤完 也 回 不 来 了).
+#   3) H3M_PURGE_FILE_CACHE=0 (12-06 05:48 改, 原来 是 1): **不** 再 挤 文件页缓存.
+#      原来 的 理由 (12-01): MLX 装 权重 = 拷进 Metal buffer (44G) + 权重 文件 赖 在
+#      文件页缓存 (38G) = 82G / 96G → macOS 压缩 显存 → 每步 30 秒 变 111~207 秒.
+#      ✅ 那 个 前提 现在 **不 成立** 了: 12-06 权重 改 用 F_NOCACHE 顺序读
+#      (H3M_NOCACHE_MODE) → 文件页缓存 里 **不留 第二 份 权重** (实测 +0.00 GB),
+#      文件页缓存 只 剩 3.5~8G → 挤它 **挤 不出 什么** (实测: 分配 30G 只 挤掉 1.4G),
+#      而 这 "分配 30G 脏页" 本身 就 是 把 机器 推进 压缩器 的 那 一 推 → 关掉.
 #   4) H3M_RELEASE_TE=0 / H3M_RELEASE_VAE=0: 文字塔 / VAE **常驻, 不 放**.
 #      ⚠⚠ 12-01 定案: "放 掉" 本身 就 是 **死等 的 触发 条件** —— 引擎 自己 的 注释
 #      (engine.py `_release_vae_default`) 就 写 着:
@@ -573,12 +571,20 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      → 步时 >100 秒 (2026-12-01 10:12 用 107 帧 窗口 实测: 第 1 步 就 848 秒).
 # ============================================================
 export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-1}
-export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-1}
 # 2026-12-06: 权重 走 内存 (顺序读 + F_NOCACHE) —— 文件页缓存 里 不留 第二 份 权重.
 #   F_NOCACHE 只 对 顺序读 有效; mlx 读 safetensors 是 跳跃读, 所以 只能 自己
 #   顺序 读 进 内存 再 喂 给 mlx (见 vendor/minimax-h3_mlx_src/minimax_h3_mlx/mlx_io.py).
 #   实测 (249): 顺序读 + F_NOCACHE -> 文件页缓存 +0.00 GB; 跳跃读 -> +4.61 GB.
-export H3M_NOCACHE_MODE=\${H3M_NOCACHE_MODE:-ram}
+# 2026-12-06 05:48 改: **fd** (把 fd 直接 给 mlx, fd 上 设 F_NOCACHE), 不 再 是 ram.
+#   ram 模式 会 把 整个 权重 文件 顺序读 进 RAM 再 喂 mlx → **装载 时 RAM 里 多 一 份
+#   36G** (RAM 36G + GPU 38G + 系统 8G = 82G, 96G 的 机 只 剩 14G 空) → 内核 开始
+#   压缩/换页 → 每步 16 → 27 → 122 秒 (249, 12-06 04:38~05:42 实测).
+#   fd 模式 没有 那 一 份 RAM 副本, 权重 留在 文件页缓存 (干净页, 内核 有压力 自己回收),
+#   下一段 装载 还是 页缓存 命中 (快).
+export H3M_NOCACHE_MODE=\${H3M_NOCACHE_MODE:-fd}
+# 2026-12-06 05:48 改: **0** —— 不 再 "分配 30~48G 脏页" 去 挤 文件页缓存.
+#   那 一 步 本身 就 是 把 机器 推进 压缩器 的 那 一 推 (249 实测: 分配 30G 只 挤掉 1.4G).
+export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-0}
 export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}
 export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
 export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
