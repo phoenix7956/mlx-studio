@@ -730,6 +730,26 @@ if [ -x "$VENV_MCP/bin/python" ] && "$VENV_MCP/bin/python" -c "import mcp" >/dev
   "$VENV_MCP/bin/python" "$RUNTIME/tools/register_mcp.py" --command "$OURS/bin/mlx-mcp" 2>&1 | sed 's/^/   /' || true
 fi
 
+# —— 全局串行 体检 (硬要求: 所有 事 都 必须 串行) ——
+# 11-30 那 次 回滚 把 server.py 整个 换成 旧 版, **顺手 把 全局 GPU 锁 删 了**,
+# 之后 一路 正常, 直到 12-06 上午 四个 压测 进程 并行 吃 221G → **内核 panic**.
+# 文档 写 着 "机器强制", 但 之前 **没有 任何 检查** —— 锁 能 被 悄悄 删掉,
+# 要 到 下次 崩 了 才 知道. 现在 部署 完 立刻 体检:
+# 锁 少 一处 / 内存 被 封顶 / 出现 launchctl submit → **当场 报错**.
+if [ -f "$RUNTIME/tools/check_serial.py" ]; then
+  say "体检: 全局串行 …"
+  if _ser_out="$("$PY" "$RUNTIME/tools/check_serial.py" --root "$RUNTIME" 2>&1)"; then
+    _ser_rc=0
+  else
+    _ser_rc=$?
+  fi
+  printf '%s\n' "$_ser_out" | sed 's/^/   /'
+  if [ "$_ser_rc" != "0" ]; then
+    say "✗✗ 全局串行 体检 **不通过** —— 这 台 机器 上 有 入口 没 被 锁 管住"
+    say "   (硬要求: 所有 事 都 必须 串行. 详情 见 上面 的 违规项)"
+  fi
+fi
+
 cat <<EOF
 
 【装 好 了】
