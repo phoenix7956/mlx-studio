@@ -92,6 +92,22 @@ for f in "$CORE"/*.py; do
   [ "$f" = "$RUNTIME/$b" ] && continue      # 同 一个 文件 (就地 重装) —— 别 cp, 会 报 identical 而 中断
   cp "$f" "$RUNTIME/" 2>/dev/null || true
 done
+# —— ACE 出歌 服务 的 包装层 (串行锁 + attention 选型 纠正) ——
+# 放 在 **单独 的 ace-bridge 目录**, 不 放 RUNTIME —— 因为 RUNTIME 里 有 一个
+# 空 的 kernels/ 目录, 一旦 那个 目录 进了 sys.path, `import kernels` 会 假 成功
+# (PEP 420 namespace package) → ACE 误选 kernels-community/flash-attn3 →
+# transformers 没 注册 这个 名字 → **每首歌 都 在 生成 时 炸** (2026-12-06 实测).
+# ace_serial_app.py 自己 用 importlib 按 文件 路径 加载 mlx_mem, 不 依赖 PYTHONPATH.
+if [ -f "$CORE/ace_serial_app.py" ]; then
+  mkdir -p "$OURS/ace-bridge"
+  cp "$CORE/ace_serial_app.py" "$OURS/ace-bridge/" 2>/dev/null || true
+fi
+# —— 删掉 RUNTIME 里 的 空 kernels/ 目录 (2026-12-06) ——
+# 它 是 2026-11-05 不知道 谁 建 的 空目录. 只要 RUNTIME 在 sys.path 上, Python 就
+# 把它 当 PEP 420 **namespace package** → `import kernels` 假 成功 → 任何 判断
+# "flash-attn3 装 了 没" 的 代码 都 会 误判 (ACE 就 中 了 招).
+# 空目录 本来 就 没 用, 直接 删.
+[ -d "$RUNTIME/kernels" ] && [ -z "$(ls -A "$RUNTIME/kernels" 2>/dev/null)" ] && rmdir "$RUNTIME/kernels" 2>/dev/null
 for f in model_catalog.json; do
   [ -f "$CORE/$f" ] || continue
   [ "$CORE/$f" = "$RUNTIME/$f" ] && continue
