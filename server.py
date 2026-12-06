@@ -10,6 +10,11 @@ from urllib.parse import urlparse, parse_qs, unquote
 import api_full
 import outputs
 try:
+    # 全局 GPU 排他锁 (跨进程 flock) —— 纯 Python, 不依赖 mlx.core, 不会 导入 失败.
+    import mlx_mem
+except Exception:
+    mlx_mem = None
+try:
     import mlx.core as mx
 except Exception:
     mx = None
@@ -153,6 +158,39 @@ class Result:
 # 闭源 也是 串行 (一次 出片 会 挡 住 chat 几 分钟), 我们 用 等 + 明确 报错, 不 是 死锁.
 VIDEO_WAIT_MAX = 600
 
+
+def _gpu_serial(tag, timeout=None):
+    """**全局 GPU 排他** —— 用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
+
+    模块级 (不 是 H 类 的 方法) —— 因为 出片 的 真正 入口 是 `Srv._do_video`
+    (Srv 类), 那边 也要 拿 这 把 锁.
+
+    和 出片 用 **同一个** 跨进程 锁 文件 (`mlx_mem.gpu_lock`) → 视频 / 图片 /
+    音乐 / 大模型 互相 排队, 跨 进程 也 排队 (server + 探针 + 跑批 脚本 +
+    压测 脚本). 锁 是 **可重入** 的 → 出片 路径 里 顺带 调 load() 不会 自死锁.
+
+    ⚠ 2026-12-06: 这段 是 从 8028b66 (11-29 "串行: 全局 GPU 排他") 拿回来 的.
+    11-30 的 回滚 (37bd327) 为了 换 回 出片 参数 把 server.py 整个 换成 11-27
+    那 版, 顺手 把 这 把 锁 一起 删 了 —— 结果 是 "所有 事 串行" 这 条 硬 要求
+    在 线上 **没有 任何 强制 手段**, 只 剩 我 自己 记性. 12-06 09:14 的 内核
+    panic (三个 压测 进程 并行 吃 221G / 128G 机器) 就是 这么 来 的.
+    """
+    if mlx_mem is None:
+        raise RuntimeError("mlx_mem 导入 失败 —— 全局 串行 锁 不可用, 拒绝 出片")
+    return mlx_mem.gpu_lock(tag, timeout=(VIDEO_WAIT_MAX if timeout is None else timeout))
+
+
+# ===== GPU 降功耗 恢复 (2026-11-30 / 12-06 实测, 12-06 补回) =====
+#   Apple 平台: GPU **持续满载** 会 进 低功耗 状态 (时钟掉下去).
+#   实测 (249, M5 Ultra): 空载 150 秒 → 97.7 TFLOPS; 持续满载 20 秒 → 6.1 TFLOPS;
+#   满载 7 分钟 回 不 来; 再 空载 150 秒 → **完全恢复**.
+#   症状: 同一 窗口 里 第 1 步 27.6 秒 → 第 7 步 53.9 秒; 下一 窗口 从 51 秒 起
+#   (没 恢复) → 249 实测 51 → 202 秒/步, 一 镜 要 90 分钟.
+#   ⚠ 11-27 那 次 回滚 把 这 一 套 **连 同 冷却 一起 删掉 了** —— 于是 12-06 又
+#     出现 "16 → 27 → 46 → 105 秒/步" 的 逐段 劣化 曲线. 这 一 次 不 再 删.
+VIDEO_COOLDOWN_S    = float(os.environ.get("MLX_VIDEO_COOLDOWN_S", "30"))   # 两 片 之间 冷却
+VIDEO_WINDOW_IDLE_S = float(os.environ.get("MLX_VIDEO_WINDOW_IDLE_S", "120")) # 窗口 之间 空 一会儿
+
 # ============================================================ WebSocket (WS /v1/responses)
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -277,6 +315,7 @@ class Srv:
         self._inflight={}; self._inflight_lock=threading.Lock()
         self.video_lock=threading.RLock()   # RLock: _do_video 内部 也 会 拿 (老 /video 路由 已 拿 过)
         self._video_busy=False          # 出片 中 (视频 引擎 持有 ~25G, 别的 引擎 装 不 上)
+        self._video_cooldown_until=0.0  # 上一 片 结束 的 时刻 —— 下一 片 先 等 GPU 回 boost
         self._image_busy=False         # 出图 中 (老 标志)
         self._image_running=0          # 正在 出图 的 请求 数 (换 模型 时 看 有没有 别人 在 跑)
         self.sessions={}; self.session_lock=threading.Lock()
@@ -465,6 +504,14 @@ class Srv:
                            keyframe_anchors=cur_anchors,
                            ref_images=ref_imgs or None)
             vids.append(r.video); auds.append(r.audio); sr=r.sample_rate; fps=r.fps
+            # —— 窗口 之间 让 GPU 回到 boost (2026-11-30 实测, 关键) ——
+            #   GPU 持续满载 → 进 低功耗 状态 → 每步 慢 2~4 倍; 空 一会儿 才 回得来.
+            #   窗口 之间 一次 都 不 空 → 后 面 的 窗口 全 是 降 功耗 状态.
+            if VIDEO_WINDOW_IDLE_S > 0 and wi < windows-1:
+                print("[video] %s 窗口 %d/%d 出完 —— 空 %.0f 秒 让 GPU 回 boost"
+                      % (time.strftime("%H:%M:%S"), wi+1, windows, VIDEO_WINDOW_IDLE_S),
+                      file=sys.stderr, flush=True)
+                time.sleep(VIDEO_WINDOW_IDLE_S)
             if wi<windows-1:
                 from PIL import Image
                 cur=[Image.fromarray(np.ascontiguousarray(r.video[-1]))]
@@ -474,6 +521,21 @@ class Srv:
         class _R: pass
         o=_R(); o.video=video; o.audio=audio; o.sample_rate=sr; o.fps=fps
         return o
+    def _video_cooldown(self):
+        """两 片 之间 的 冷却 —— 让 上一 片 把 GPU 跑满 之后, GPU 回 到 boost 状态.
+
+        实测 (249, M5 Ultra): 空载 150 秒 → 97.7 TFLOPS; 持续满载 20 秒 → 6.1 TFLOPS;
+        满载 7 分钟 回 不 来; 再 空载 150 秒 → 完全恢复.
+        不 等 → 每步 从 16 秒 爬 到 105 秒 (12-06 实测 的 劣化 曲线).
+        ⚠️ 必须 睡 满 —— 以前 是 time.sleep(min(rem,120)), 冷却 设 180 秒 时
+           实际 只 睡 120 秒, 剩下 60 秒 被 吃掉 (等于 悄悄 打了个 折).
+        """
+        rem = self._video_cooldown_until - time.time()
+        if rem > 0:
+            rem=min(rem,VIDEO_WAIT_MAX)
+            print("[video] 冷却 %.0f 秒 (GPU 降功耗 要 恢复)" % rem,file=sys.stderr,flush=True)
+            time.sleep(rem)
+
     def _do_video(self,q,done=None):
         sid=q.get("session",[None])[0]
         hold=sid is not None and self.session_active(sid)
@@ -482,100 +544,136 @@ class Srv:
         got=self.video_lock.acquire(timeout=VIDEO_WAIT_MAX)
         if not got:
             raise RuntimeError("已 有 出片 在 跑, 一次 只 出 一 片, 稍 后 再试")
-        self._video_busy=True
         try:
-            # 视频 模型 (h3-4bit / wan2-ti2v-5b) —— 决定 用 哪个 引擎
-            mid=(q.get("model") or [None])[0]
-            self.load("video", mid)
-            t0=time.time()
-            # 闭源 契约 的 扩展 参数: 画布 / 首尾 关键帧
-            h_=q.get("height",[None])[0]; w_=q.get("width",[None])[0]
-            kf_imgs=[]; anchors=[]
-            for key,anc in (("first_frame_image","first"),("last_frame_image","last")):
-                v=q.get(key,[None])[0]
-                if v:
+            # ⚠ 全局 GPU 排他 (2026-12-06 补上) —— 这 是 **真正 的 出片 入口**
+            #   (/v1/video/generations → _run_video_v1 → _do_video).
+            #   ⚠⚠ 之前 只 在 旧 的 `_video_body` 那 条 路 上 拿锁 —— 而 现在
+            #   界面 / i2v 管线 走 的 是 这 条 → **出片 根本没 受 排他 约束**
+            #   (249 上 实测: 出片 的 时候 并发 装模型 都 能 插 进来).
+            with _gpu_serial("出片"):
+                # GPU 降功耗 恢复: 上一 片 跑 完 让 GPU 满载 过 → 下一 片 先 等它 回 boost
+                self._video_cooldown()
+                self._video_busy=True
+                # 视频 模型 (h3-4bit / wan2-ti2v-5b) —— 决定 用 哪个 引擎
+                mid=(q.get("model") or [None])[0]
+                self.load("video", mid)
+                t0=time.time()
+                # 闭源 契约 的 扩展 参数: 画布 / 首尾 关键帧
+                h_=q.get("height",[None])[0]; w_=q.get("width",[None])[0]
+                kf_imgs=[]; anchors=[]
+                for key,anc in (("first_frame_image","first"),("last_frame_image","last")):
+                    v=q.get(key,[None])[0]
+                    if v:
+                        try:
+                            from PIL import Image
+                            import io as _io, base64 as _b64
+                            raw=v.split(",",1)[-1] if "," in v else v
+                            im=Image.open(_io.BytesIO(_b64.b64decode(raw))).convert("RGB")
+                            kf_imgs.append(im); anchors.append(anc)
+                        except Exception as e:
+                            print("[video] %s 读 不 了: %s" % (key,e),file=sys.stderr,flush=True)
+                # 参考图 (H3 官方 reference 模式): 只 进 文本塔, 不 当 关键帧 ——
+                # 提示词 里 用 <Picture N> 指代 (官方 文案 写 @图片N)。官方 上限: 图片 9 / 视频 3 / 音频 3。
+                ref_imgs=[]
+                for v in (q.get("ref_images") or [])[:9]:
+                    if not v: continue
                     try:
                         from PIL import Image
                         import io as _io, base64 as _b64
                         raw=v.split(",",1)[-1] if "," in v else v
-                        im=Image.open(_io.BytesIO(_b64.b64decode(raw))).convert("RGB")
-                        kf_imgs.append(im); anchors.append(anc)
+                        ref_imgs.append(Image.open(_io.BytesIO(_b64.b64decode(raw))).convert("RGB"))
                     except Exception as e:
-                        print("[video] %s 读 不 了: %s" % (key,e),file=sys.stderr,flush=True)
-            # 参考图 (H3 官方 reference 模式): 只 进 文本塔, 不 当 关键帧 ——
-            # 提示词 里 用 <Picture N> 指代 (官方 文案 写 @图片N)。官方 上限: 图片 9 / 视频 3 / 音频 3。
-            ref_imgs=[]
-            for v in (q.get("ref_images") or [])[:9]:
-                if not v: continue
+                        print("[video] 参考图 读 不 了: %s" % e,file=sys.stderr,flush=True)
+                res=self._video_windows(q,kf_imgs,tuple(anchors),ref_imgs or None)
+                # —— 记 一次 实测 速度 (界面 用 它 估 预计 耗时) ——
                 try:
-                    from PIL import Image
-                    import io as _io, base64 as _b64
-                    raw=v.split(",",1)[-1] if "," in v else v
-                    ref_imgs.append(Image.open(_io.BytesIO(_b64.b64decode(raw))).convert("RGB"))
-                except Exception as e:
-                    print("[video] 参考图 读 不 了: %s" % e,file=sys.stderr,flush=True)
-            res=self._video_windows(q,kf_imgs,tuple(anchors),ref_imgs or None)
-            # —— 记 一次 实测 速度 (界面 用 它 估 预计 耗时) ——
-            try:
-                _st=int((q.get("steps") or ["0"])[0] or 0)
-                _nf=int((q.get("num_frames") or ["0"])[0] or 0)
-                self.last_video_sec=round(time.time()-t0,1)
-                self.last_video_steps=_st
-                self.last_video_w=int(w_ or 0); self.last_video_h=int(h_ or 0)
-                self.last_video_frames=_nf
-                # 真实 画布 / 帧数 / 行数 —— 引擎 知道, 别 猜
-                _vw=int(getattr(res,"video").shape[2]) if getattr(res,"video",None) is not None else 0
-                _vh=int(getattr(res,"video").shape[1]) if getattr(res,"video",None) is not None else 0
-                if _vw and _vh:
-                    self.last_video_w=_vw; self.last_video_h=_vh
-                _vf=int(getattr(res,"video").shape[0]) if getattr(res,"video",None) is not None else 0
-                if _vf:
-                    self.last_video_frames=_vf
-                _rows=int(getattr(res,"sequence_length",0) or 0)
-                _sps=float(getattr(res,"seconds_per_step",0) or 0)
-                self.last_video_rows=_rows; self.last_video_sec_per_step=round(_sps,3)
-                if _rows>0 and _sps>0:
-                    self.video_samples.append((float(_rows),float(_sps)))
-                    self._fit_video_speed()
-                print("[video] 实测: %.1f 秒 (%s 步, %sx%s, %s 帧, %s 行, %.1f 秒/步)" % (
-                    self.last_video_sec,_st,self.last_video_w,self.last_video_h,
-                    self.last_video_frames,_rows,_sps),file=sys.stderr,flush=True)
-            except Exception:
-                pass
-            # 批量 出片 时 产物 落 批次 目录 (out_dir 传 进来) —— 不然 一堆 片 混 在 视频 根目录
-            _odir=q.get("out_dir",[None])[0]
-            if _odir:
-                try:
-                    os.makedirs(_odir, exist_ok=True)
-                    out=outputs.path_for("video","mx_video","",sub=os.path.basename(_odir.rstrip("/")))
+                    _st=int((q.get("steps") or ["0"])[0] or 0)
+                    _nf=int((q.get("num_frames") or ["0"])[0] or 0)
+                    self.last_video_sec=round(time.time()-t0,1)
+                    self.last_video_steps=_st
+                    self.last_video_w=int(w_ or 0); self.last_video_h=int(h_ or 0)
+                    self.last_video_frames=_nf
+                    # 真实 画布 / 帧数 / 行数 —— 引擎 知道, 别 猜
+                    _vw=int(getattr(res,"video").shape[2]) if getattr(res,"video",None) is not None else 0
+                    _vh=int(getattr(res,"video").shape[1]) if getattr(res,"video",None) is not None else 0
+                    if _vw and _vh:
+                        self.last_video_w=_vw; self.last_video_h=_vh
+                    _vf=int(getattr(res,"video").shape[0]) if getattr(res,"video",None) is not None else 0
+                    if _vf:
+                        self.last_video_frames=_vf
+                    _rows=int(getattr(res,"sequence_length",0) or 0)
+                    _sps=float(getattr(res,"seconds_per_step",0) or 0)
+                    self.last_video_rows=_rows; self.last_video_sec_per_step=round(_sps,3)
+                    if _rows>0 and _sps>0:
+                        self.video_samples.append((float(_rows),float(_sps)))
+                        self._fit_video_speed()
+                    print("[video] 实测: %.1f 秒 (%s 步, %sx%s, %s 帧, %s 行, %.1f 秒/步)" % (
+                        self.last_video_sec,_st,self.last_video_w,self.last_video_h,
+                        self.last_video_frames,_rows,_sps),file=sys.stderr,flush=True)
                 except Exception:
+                    pass
+                # 批量 出片 时 产物 落 批次 目录 (out_dir 传 进来) —— 不然 一堆 片 混 在 视频 根目录
+                _odir=q.get("out_dir",[None])[0]
+                if _odir:
+                    try:
+                        os.makedirs(_odir, exist_ok=True)
+                        out=outputs.path_for("video","mx_video","",sub=os.path.basename(_odir.rstrip("/")))
+                    except Exception:
+                        out=outputs.base_for("video","mx_video")
+                else:
                     out=outputs.base_for("video","mx_video")
-            else:
-                out=outputs.base_for("video","mx_video")
-            try:
-                from minimax_h3_mlx.media import save_mp4
-                save_mp4(out+".mp4",res.video,res.fps,res.audio,res.sample_rate)
-                fr=f"file://{out}.mp4"
-            except Exception:
-                from minimax_h3_mlx.media import save_frames,save_wav
-                save_frames(out,res.video); save_wav(out+".wav",res.audio,res.sample_rate); fr=f"file://{out}"
-            # ---- 出完 一 条: 把 缓存 里 的 Metal buffer 当场 还 给 驱动 -------------
-            #   249, 12-01 14:10~14:35 实测: **不还** → MLX 把 释放 掉 的 buffer 全 留在
-            #   缓存 里 → 驱动 一路 涨 到 74G → 96G 的 机 只 剩 0.2G 空 + 7G 压缩 →
-            #   **下一个 窗口 每步 从 31 秒 变 50 秒** (每步 都 在 等 操作系统 解压;
-            #   GPU 利用率 1% / 进程 CPU 0% —— 不 是 算 不动, 是 等 内存).
-            #   当场 还 (先 synchronize → GPU 空闲) → 驱动 回到 ~56G → 系统 有 25G 空
-            #   → 31 秒/步 能 一直 保持.
-            #   ⚠ 开关 MLX_RELEASE_BUFFERS=1 (默认 **关**): 在 eval 中途 还 buffer 会 把
-            #     IOGPU 的 finalize ioctl 卡死; 这里 是 片子 **存完 之后** 做, GPU 空闲.
-            try:
-                import mlx_mem
-                mlx_mem.trim("出片后")
-                mlx_mem.release_buffers("出片后")
-            except Exception:
-                pass
+                try:
+                    from minimax_h3_mlx.media import save_mp4
+                    save_mp4(out+".mp4",res.video,res.fps,res.audio,res.sample_rate)
+                    fr=f"file://{out}.mp4"
+                except Exception:
+                    from minimax_h3_mlx.media import save_frames,save_wav
+                    save_frames(out,res.video); save_wav(out+".wav",res.audio,res.sample_rate); fr=f"file://{out}"
+                # ---- 出完 一 条: 卸 掉 **这一段** 的 加载 (下一段 从 干净 状态 开始) ----
+                #   用户 的 要求 (2026-12-06): "出第三段的时候, 第一段的加载就应该卸载".
+                #   ⚠⚠ 顺序 (12-06 实测, 定案): **先 卸, 再 还 缓存**.
+                #     先 还 缓存 → 模型 还 活着 (38G 在 驱动) → 下一段 装载 时
+                #     RAM 里 36G + 驱动 里 38G 同时 在 → 峰值 撞 工作集 →
+                #     压缩器 涨 起来 → 每步 越 越 慢 (12-06 04:38 实测 37.5 → 101.3 秒).
+                #     先 卸 (段 的 临时 态 全 放) → 再 还 缓存 → 驱动 侧 回落 → 步时 平.
+                try:
+                    # 默认 跟 环境变量 走; 单 请求 可以 覆盖 (A/B 用).
+                    _us=(q.get("unload_segment") or [None])[0]
+                    _do_unload=(os.environ.get("MLX_UNLOAD_AFTER_VIDEO","1").strip()
+                                in ("1","true","yes")) if _us is None else (str(_us) in ("1","true","yes"))
+                    if _do_unload:
+                        _e=self.engines.get("video")
+                        if _e is not None and hasattr(_e,"unload_segment"):
+                            _e.unload_segment(hard=os.environ.get(
+                                "MLX_UNLOAD_SEGMENT_HARD","0").strip() in ("1","true","yes"))
+                except Exception as e:
+                    print("[video] 卸 一段 失败: %r" % (e,),file=sys.stderr,flush=True)
+                # ---- 出完 一 条: 把 缓存 里 的 Metal buffer 当场 还 给 驱动 -------------
+                #   249, 12-01 14:10~14:35 实测: **不还** → MLX 把 释放 掉 的 buffer 全 留在
+                #   缓存 里 → 驱动 一路 涨 到 74G → 96G 的 机 只 剩 0.2G 空 + 7G 压缩 →
+                #   **下一个 窗口 每步 从 31 秒 变 50 秒** (每步 都 在 等 操作系统 解压;
+                #   GPU 利用率 1% / 进程 CPU 0% —— 不 是 算 不动, 是 等 内存).
+                #   当场 还 (先 synchronize → GPU 空闲) → 驱动 回到 ~56G → 系统 有 25G 空
+                #   → 31 秒/步 能 一直 保持.
+                #   ⚠ 开关 MLX_RELEASE_BUFFERS=1 (默认 **关**): 在 eval 中途 还 buffer 会 把
+                #     IOGPU 的 finalize ioctl 卡死; 这里 是 片子 **存完 之后** 做, GPU 空闲.
+                try:
+                    import mlx_mem
+                    mlx_mem.trim("出片后")
+                    # clear_cache 开关: 默认 跟 环境变量 走; 单 请求 可 覆盖 (A/B 用).
+                    #   1 = 出完 就 还 给 驱动 (段 间 卸载 必须 配 它, 见 上 面 的 顺序 说明)
+                    #   0 = 缓存 留着 (下一条 装回 来 是 缓存 命中, 快, 但 驱动 侧 会 累积)
+                    _cc=(q.get("clear_cache") or [None])[0]
+                    _rel = (os.environ.get("MLX_RELEASE_BUFFERS","0").strip()
+                            in ("1","true","yes")) if _cc is None else (str(_cc) in ("1","true","yes"))
+                    mlx_mem.set_release_after_video(_rel)
+                    mlx_mem.release_buffers("出片后")
+                except Exception:
+                    pass
         finally:
             self._video_busy=False
+            # 下一 片 先 缓 一 缓 (让 GPU 从 满载 降功耗 状态 里 回 来)
+            self._video_cooldown_until=time.time()+VIDEO_COOLDOWN_S
             self.video_lock.release()
         # 出完不卸 — 只由 置 闲 计 时 器 (30min) 或 手 动 /unload 决 定 卸
         self.touch("video")
@@ -1143,8 +1241,10 @@ class Srv:
     def _v1_image(self,q):
         import time as _t
         prompt=q.get("prompt",[""])[0]; out=outputs.path_for("image","mx_v1_img","png")
-        self.load("image")
-        self.engines["image"].generate(prompt,out=out,steps=int(q.get("n_steps",["4"])[0]),seed=int(q.get("seed",["0"])[0]))
+        # 全局 串行 —— 和 视频 用 同一 把 跨进程 锁.
+        with mlx_mem.gpu_lock("图片", timeout=VIDEO_WAIT_MAX):
+            self.load("image")
+            self.engines["image"].generate(prompt,out=out,steps=int(q.get("n_steps",["4"])[0]),seed=int(q.get("seed",["0"])[0]))
         self.touch("image"); self._j({"data":[{"url":self._out_url(out)}]})
     def _v1_music(self,q):
         import time as _t
@@ -1634,14 +1734,32 @@ class H(BaseHTTPRequestHandler):
         else:
             # 闭源 契约: 未知 端点 -> {"error":{"message":"Unknown endpoint","type":"not_found","code":404}}
             self._j({"error":{"message":"Unknown endpoint","type":"not_found","code":404}},404)
+    def _gpu_serial(self,tag,timeout=None):
+        """**全局 GPU 排他** —— 用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
+
+        和 出片 用 **同一个** 跨进程 锁 文件 (`mlx_mem.gpu_lock`) → 视频 / 图片 /
+        音乐 / 大模型 互相 排队, 跨 进程 也 排队 (server + 探针 + 跑批 脚本 +
+        压测 脚本). 锁 是 **可重入** 的 → 出片 路径 里 顺带 调 load() 不会 自死锁.
+
+        ⚠ 2026-12-06: 这段 是 从 8028b66 (11-29 "串行: 全局 GPU 排他") 拿 回来 的.
+        11-30 的 回滚 (37bd327) 为了 换 回 出片 参数 把 server.py 整个 换成 11-27
+        那 版, 顺手 把 这 把 锁 一起 删 了 —— 结果 是 "所有 事 串行" 这 条 硬 要求
+        在 线上 **没有 任何 强制 手段**, 只 剩 我 自己 记性. 12-06 09:14 的 内核
+        panic (三个 压测 进程 并行 吃 221G / 128G 机器) 就是 这么 来 的.
+        """
+        return _gpu_serial(tag, timeout=timeout)
+
     def _run_image(self,prompt,out,w,h,steps,seed,local_out=None):
-        t0=time.time()
-        self.srv.load("image", self.srv._image_mid_pref or None)
-        self.srv._image_running+=1
-        try:
-            self.srv.engines["image"].generate(prompt,out=out,width=w,height=h,steps=steps,seed=seed)
-        finally:
-            self.srv._image_running-=1
+        # 全局 串行 —— 用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
+        # 图片 和 视频 用 **同一个** 跨进程 锁: 视频 出片 时, 图片 一律 排队.
+        with self._gpu_serial("图片"):
+            t0=time.time()
+            self.srv.load("image", self.srv._image_mid_pref or None)
+            self.srv._image_running+=1
+            try:
+                self.srv.engines["image"].generate(prompt,out=out,width=w,height=h,steps=steps,seed=seed)
+            finally:
+                self.srv._image_running-=1
         sec=round(time.time()-t0,1)
         self.srv.touch("image")
         with self.srv.metrics_lock:
@@ -1659,6 +1777,11 @@ class H(BaseHTTPRequestHandler):
                 fr=f"file://{local_path}"
         self._j(self._fix_urls({"url":fr,"sec":sec,"unloaded":False}))
     def _run_music(self,prompt,lyrics="",lang="en",sec="30",local_out=None):
+        # ⚠ 这里 **故意 不 拿** 全局 GPU 锁 (2026-12-06).
+        #   出歌 的 GPU 活在 **另一个 服务** 里 (ACE-Step, :7861), 那个 服务
+        #   自己 拿 那把 锁 (ace_serial_app.py 把它 包 上了).
+        #   两边 都 拿 → 服务端 拿 着 锁 等 ACE 出歌, ACE 等 这把 锁 → **死等**.
+        #   所以 串行 由 ACE 侧 负责 (它 连 直接 打 :7861 的 客户端 也 管得住).
         out=self.srv._music(prompt,sec,lyrics=lyrics,lang=lang)
         self.srv.touch("music")
         with self.srv.metrics_lock:
@@ -1674,16 +1797,18 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(lp): out={"url":f"file://{lp}","sec":out.get("sec"),"lyrics":bool(lyrics)}
         self._j(self._fix_urls(out) if out else {"error":"无 结 果"}, 200 if (out and "url" in out) else 502)
     def _run_llm(self,prompt):
-        self.srv.load("llm")
-        out=self.srv.engines["llm"].generate(prompt)
+        with self._gpu_serial("大模型"):
+            self.srv.load("llm")
+            out=self.srv.engines["llm"].generate(prompt)
         self.srv.touch("llm")
         self._j({"reply":out,"unloaded":False})
     def _run_responses(self,prompt):
-        self.srv.load("llm")
-        try:
-            r=self.srv.engines["llm"].generate(prompt)
-        except Exception as e:
-            self._j({"error":str(e)},503); return
+        with self._gpu_serial("大模型"):
+            self.srv.load("llm")
+            try:
+                r=self.srv.engines["llm"].generate(prompt)
+            except Exception as e:
+                self._j({"error":str(e)},503); return
         self.srv.touch("llm")
         self._j({"output":[{"type":"message","content":[{"type":"output_text","text":r}]}]})
     # ---------- WS /v1/responses (闭源 有 这 个 端点) ----------
@@ -1982,7 +2107,9 @@ class H(BaseHTTPRequestHandler):
             else:
                 try:
                     # mid 传 进去 —— 装 的 是 用户 点 的 那 一个 模型, 不 是 默认 那个
-                    self.srv.load(kind,mid=mid); self.srv.touch(kind)
+                    # 装 模型 = 占 GPU 显存 → 也 要 排队 (出片 时 别 硬塞 一个进去).
+                    with self._gpu_serial("装模型",timeout=VIDEO_WAIT_MAX):
+                        self.srv.load(kind,mid=mid); self.srv.touch(kind)
                 except MemGuardError as e:
                     self._j({"error":{"message":str(e),"type":"server_error","code":503}},503); return
                 except Exception as e:
@@ -2144,13 +2271,14 @@ class H(BaseHTTPRequestHandler):
         out=outputs.path_for("image","mx_v1img","png")
         t0=time.time()
         mid=b.get("model") or self.srv._image_mid_pref or None
-        self.srv.load("image", mid)
-        _st=int(b.get("steps",0) or 0)
-        self.srv._image_running+=1
-        try:
-            self.srv.engines["image"].generate(prompt,out=out,width=w,height=h,steps=_st,seed=int(b.get("seed",0)))
-        finally:
-            self.srv._image_running-=1
+        with self._gpu_serial("图片"):
+            self.srv.load("image", mid)
+            _st=int(b.get("steps",0) or 0)
+            self.srv._image_running+=1
+            try:
+                self.srv.engines["image"].generate(prompt,out=out,width=w,height=h,steps=_st,seed=int(b.get("seed",0)))
+            finally:
+                self.srv._image_running-=1
         sec=round(time.time()-t0,1)
         self.srv.touch("image")
         with self.srv.metrics_lock:
@@ -2167,6 +2295,8 @@ class H(BaseHTTPRequestHandler):
         sec=str(b.get("duration_seconds",b.get("seconds",30)))
         lyrics=(b.get("lyrics") or "")
         lang=b.get("lang","en")
+        # ⚠ 这里 **故意 不 拿** 全局 GPU 锁 —— 见 _run_music 的 说明:
+        #   串行 由 ACE 服务 自己 负责 (它 拿 锁), 两边 都 拿 会 死等.
         out=self.srv._music(prompt,sec,lyrics=lyrics,lang=lang)
         self.srv.touch("music")
         with self.srv.metrics_lock:
@@ -2231,33 +2361,37 @@ class H(BaseHTTPRequestHandler):
         for m in reversed(msgs):
             if m.get("role")=="user":
                 c=m.get("content"); prompt=c if isinstance(c,str) else " ".join(x.get("text","") for x in c if isinstance(x,dict)); break
-        self.srv.load("llm")
-        try:
-            reply=self.srv.engines["llm"].generate(prompt or "hello")
-        except Exception as e:
-            self._j({"error":str(e)},503); return
+        with self._gpu_serial("大模型"):
+            self.srv.load("llm")
+            try:
+                reply=self.srv.engines["llm"].generate(prompt or "hello")
+            except Exception as e:
+                self._j({"error":str(e)},503); return
         self.srv.touch("llm")
         self._j({"choices":[{"message":{"role":"assistant","content":reply}}]})
     def _run_responses_v1(self,b):
         inp=b.get("input","")
         if isinstance(inp,list):
             inp=" ".join(x.get("text","") if isinstance(x,dict) else str(x) for x in inp)
-        self.srv.load("llm")
-        try:
-            r=self.srv.engines["llm"].generate(inp or "hello")
-        except Exception as e:
-            self._j({"error":str(e)},503); return
+        with self._gpu_serial("大模型"):
+            self.srv.load("llm")
+            try:
+                r=self.srv.engines["llm"].generate(inp or "hello")
+            except Exception as e:
+                self._j({"error":str(e)},503); return
         self.srv.touch("llm")
         self._j({"output":[{"type":"message","content":[{"type":"output_text","text":r}]}]})
     def _video_body(self,q):
         sid = q.get("session",[None])[0]
-        hold_model = sid is not None and self.srv.session_active(sid)
-        if hold_model:
-            self.srv.load("video")  # 会 话 内 复 用, 已 加 载 则 直 接 返 回
-        else:
-            self.srv.load("video")
-        t0=time.time()
-        res=self.srv.engines["video"].generate(q.get("prompt",[""])[0],float(q.get("sec",["5"])[0]),int(q.get("steps",["8"])[0]),int(q.get("seed",["0"])[0]))
+        # 全局 串行 —— 视频 是 最 大 的 GPU 消费者, 必须 和 图片/音乐/大模型 排队.
+        with self._gpu_serial("出片"):
+            hold_model = sid is not None and self.srv.session_active(sid)
+            if hold_model:
+                self.srv.load("video")  # 会 话 内 复 用, 已 加 载 则 直 接 返 回
+            else:
+                self.srv.load("video")
+            t0=time.time()
+            res=self.srv.engines["video"].generate(q.get("prompt",[""])[0],float(q.get("sec",["5"])[0]),int(q.get("steps",["8"])[0]),int(q.get("seed",["0"])[0]))
         out=outputs.base_for("video","mx_video")
         try:
             from minimax_h3_mlx.media import save_mp4

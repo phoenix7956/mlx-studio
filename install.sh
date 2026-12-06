@@ -569,13 +569,35 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      → 步时 >100 秒 (2026-12-01 10:12 用 107 帧 窗口 实测: 第 1 步 就 848 秒).
 # ============================================================
 export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-1}
-export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-1}
+export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-0}
+# H3M_NOCACHE_MODE=ram: 权重 **自己 顺序 读 进 内存** (F_NOCACHE) 再 喂 给 mlx ——
+#   macOS 的 F_NOCACHE 只 对 **顺序读** 有效, 而 mlx 读 safetensors 是 跳跃读
+#   (先 header, 再 按 每个 tensor 的 偏移 跳着 读) → 直接 把 fd 给 mlx 的话,
+#   文件页缓存 里 照样 会 留 一 份 39G 的 权重 (RAM 里 就 有 **两份** 权重) →
+#   96G 的 机 被 逼进 压缩器 → 每步 从 16 秒 变 100+ 秒 (249, 12-06 实测).
+export H3M_NOCACHE_MODE=\${H3M_NOCACHE_MODE:-ram}
 export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}
 export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
 export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
 export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
 export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-0}
+# ===== 段 间 纪律 (2026-12-06 定案) =====
+#   9) H3M_SEGMENT_POOL=pool: 段 结束 只 卸 **这段 的 临时 态** (激活/条件向量/buffer),
+#      权重 (DiT+文字塔+VAE) 留 池 里 —— 每段 重搬 39G 会 让 分配/释放 churn 一段 一段
+#      累积 → 每步 越 越 慢 (249 实测 15.7 → 122.7 秒/步, 两次 冷启 曲线 一模一样).
+#   10) H3M_POOL_KEEP_CACHE=0: 段 结束 **当场 把 MLX 缓存 还 给 驱动** ——
+#      不还 → 一段 就 把 缓存 撑 到 38.1G, 撞 78G 工作集 → 压缩器 → 每步 越 越 慢.
+#   11) MLX_UNLOAD_AFTER_VIDEO=1: 每 条 片子 结束 都 卸 一段 (老板 的 要求:
+#      "出第三段的时候, 第一段的加载就应该卸载").
+#   12) MLX_VIDEO_COOLDOWN_S / MLX_VIDEO_WINDOW_IDLE_S: GPU **持续满载** 会 进
+#      低功耗 状态 (249 实测 满载 20 秒 → 6.1 TFLOPS, 空载 150 秒 → 97.7 TFLOPS) ——
+#      片 之间 冷却 + 窗口 之间 空 一会儿 → 每 段 都 从 boost 起跑.
+export H3M_SEGMENT_POOL=\${H3M_SEGMENT_POOL:-pool}
+export H3M_POOL_KEEP_CACHE=\${H3M_POOL_KEEP_CACHE:-0}
+export MLX_UNLOAD_AFTER_VIDEO=\${MLX_UNLOAD_AFTER_VIDEO:-1}
+export MLX_VIDEO_COOLDOWN_S=\${MLX_VIDEO_COOLDOWN_S:-30}
+export MLX_VIDEO_WINDOW_IDLE_S=\${MLX_VIDEO_WINDOW_IDLE_S:-120}
 EOF
 say "环境 文件: $ENVF"
 say "环境 文件: $ENVF"

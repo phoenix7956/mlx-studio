@@ -238,7 +238,43 @@ def server_was_killed():
 #   · 每个 都 慢 5-10 倍 (两个 进程 的 显存 需求 叠加 → 撞 上 77.8G 的 线 → 压缩)
 #   · 活动监视器 里 看到 "两个 python3.11 (37G + 30G)" —— 那 就是 这么 来 的.
 # 所以 用 一个 **文件锁** 把 整台 机器 的 GPU 排他 化:
-_GPU_LOCK_PATH = os.path.expanduser("~/.ours/.mlx-gpu.lock")
+def _real_home():
+    """真实 用户 的 home —— **不 信 $HOME** (沙箱 里 $HOME 是 假 的).
+
+    同 music_mlx.py 的 _home(): 用 pwd 查 登录 用户 的 home, 查 不到 才 退回
+    expanduser("~").
+    """
+    try:
+        import pwd
+        h = pwd.getpwuid(os.getuid()).pw_dir
+        if h and os.path.isdir(h):
+            return h
+    except Exception:
+        pass
+    return os.path.expanduser("~")
+
+
+def _default_gpu_lock_path():
+    """GPU 锁 文件 的 默认 路径.
+
+    ⚠ 2026-12-06 (踩 过 两 个 坑):
+      ① 原来 是 `os.path.expanduser("~/.ours/.mlx-gpu.lock")` —— 纯 靠 HOME 推导.
+         问题: Codex 沙箱 里 HOME 指向 沙箱 home, 而 真正 的 mlx_server 跑 在
+         HOME=/Users/feng → 两边 用 的 是 **两把 不同的 锁** → 沙箱 里 的 压测
+         完全 拦不住 真正 的 服务 (反之亦然).
+      ② 改成 "从 MLX_STUDIO_HOME 推导" 也 不 够 —— 没 source env.sh 的 进程
+         (比如 我 从 终端 直接 跑 闸门) 还是 落 回 HOME → 还是 两把 锁.
+      现在: 优先 MLX_STUDIO_HOME (显式 指定 最 准), 退路 是 **真实 用户 的 home**
+      (pwd 查 出来 的, 不 是 $HOME) → 沙箱 里 和 真实 服务 **共用 一把 锁**.
+    """
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.join(_real_home(), ".ours",
+                                                            "mlx_server")
+    # MLX_STUDIO_HOME = ~/.ours/mlx_server → 锁 要 放在 ~/.ours/ (与 HOME 同级)
+    d = os.path.dirname(os.path.expanduser(home))
+    return os.path.join(d, ".mlx-gpu.lock")
+
+
+_GPU_LOCK_PATH = _default_gpu_lock_path()
 
 
 def gpu_lock_path():
@@ -374,6 +410,14 @@ def gpu_lock(tag="", timeout=0.0, poll=0.5):
     timeout > 0 : 等 那么 久 (秒), 等 不 到 就 抛 RuntimeError.
     timeout == 0: 不 等, 拿 不 到 就 立刻 抛 (调用方 自己 决定 怎么办).
 
+    ⚠ 2026-12-06 修: 原来 timeout==0 的 实现 是 **反 的** ——
+      `if timeout and (time.time()-t0) >= timeout` 在 timeout==0 时 恒 为 False
+      → 永远 不 break → **无限 重试**, 等 前 一个 进程 退出 才 抢 到.
+      这 让 "拿不到 就 立刻 报 错" 的 调用方 (压测 脚本) 实际 变成 "静静 排队",
+      跑 起来 的 表现 是 "第二个 进程 等 了 2 秒 才 进" —— 既 不是 我 要 的 语义,
+      也 掩盖 了 "已经 有 人 在 跑" 这 个 事实.
+      现在: timeout<=0 → 只 试 **一次**, 拿不到 立刻 抛.
+
     ⚠ 2026-11-29: **可重入** —— 同 一个 线程 重复 拿 不会 自死锁.
     为什么: 现在 **所有** 引擎 (视频/图片/音乐/LLM) 都 走 这 把 锁, 而 出片 的
     路径 里 会 顺带 调 load() → 再 拿 一次 —— 不 可重入 就 死等.
@@ -409,7 +453,9 @@ def gpu_lock(tag="", timeout=0.0, poll=0.5):
             got = True
             break
         except OSError:
-            if timeout and (time.time() - t0) >= timeout:
+            # ⚠ 2026-12-06 修: timeout<=0 → 只 试 一次, 拿不到 立刻 抛.
+            #   (原来 是 `if timeout and ...` → timeout==0 时 恒 False → 无限 重试.)
+            if timeout <= 0 or (time.time() - t0) >= timeout:
                 break
             time.sleep(poll)
     if not got:
@@ -428,7 +474,11 @@ def gpu_lock(tag="", timeout=0.0, poll=0.5):
         try:
             fh.seek(0)
             fh.truncate()
-            fh.write("%d %s %s\n" % (os.getpid(), tag or "-", time.strftime("%H:%M:%S")))
+            # 末 尾 补 一 个 epoch —— 拿到锁 的 时刻.
+            # 有了 它, 闸门 才能 判断 "这个 pid 是 原来 的 持有者 还是 被 复用 的 别人":
+            # 真正 的 持有者 启动 时间 一定 不晚于 这个 时刻.
+            fh.write("%d %s %s %d\n" % (os.getpid(), tag or "-",
+                                       time.strftime("%H:%M:%S"), int(time.time())))
             fh.flush()
         except Exception:
             pass
@@ -691,7 +741,32 @@ def sync():
         pass
 
 
-def release_buffers(tag=""):
+_RELEASE_AFTER_VIDEO = [False]
+
+
+def set_release_after_video(on):
+    """单 请求 开关: 出完 一条 片子 之后 要 不 要 把 缓存 还 给 驱动.
+
+    为什么 需要 它 (249, 2026-12-06 实测):
+        段 间 卸载 (每 段 结束 都 把 段 的 临时 态 del 掉) 只 解决 "模型 对象" 不 累积,
+        **不** 解决 "Metal buffer 缓存" 累积 —— 释放 掉 的 buffer 赖 在 MLX 缓存 里,
+        驱动 侧 的 分配 一路 涨 (74.3G → 77.1G), 撞上 78G 的 建议 工作集 →
+        macOS 开始 压缩 显存 (压缩器 0.4G → 6.8G) → 每步 37.5 → 101.3 秒.
+        所以 段 之间 必须 把 buffer **还 给 驱动** (清缓存), 让 下一段 装载 时
+        机器 上 只 有 "半 套" 权重 (RAM 里 那 份 + 驱动 里 那 份) → 峰值 不 撞 工作集.
+
+    ⚠ 只 对 tag=="出片后" 生效 (GPU 已经 排空 的 那个调用点). eval 中途 的
+      那些 调用点 (放 文字塔 后 等) 不 受 影响 —— 那 里 还 buffer 会 卡 IOGPU.
+    """
+    _RELEASE_AFTER_VIDEO[0] = bool(on)
+    return _RELEASE_AFTER_VIDEO[0]
+
+
+def _release_after_video():
+    return _RELEASE_AFTER_VIDEO[0]
+
+
+def release_buffers(tag="", force=False):
     """把 MLX **缓存 里 的 Metal buffer** 真正 还 给 驱动 —— 要 在 GPU 空闲 时 做.
 
     为什么 必须 单独 做 (249, 2026-11-28, 原生 栈 取证):
@@ -719,7 +794,33 @@ def release_buffers(tag=""):
     #   放 文字塔 / VAE 靠 的是 "del 引用 + gc" (engine.py 里 的 _free 之前 那 一步),
     #   **不 需要** 这 个 clear_cache —— 实测 249 放 掉 之后 31.5 秒/步, 稳.
     #   要 恢复 老 行为: MLX_RELEASE_BUFFERS=1
-    if os.environ.get("MLX_RELEASE_BUFFERS", "0").strip() in ("0", "false", "no"):
+    #
+    # ⚠ 2026-12-06 修正: 之前 (12-05 Marvis 版) 有 一 条 "除非 全局 开,
+    #   只 放行 tag=='出片后'" 的 例外 —— 结果 是 **每 条 片子 存完 就 清 32G 缓存**,
+    #   下一 段 要 从 驱动 重新 映射 → 步时 13.3 → 15.9 → 17.1 → 26.4 → 41.5 秒
+    #   越 跑 越 慢 (249 实测). 现在 的 规矩:
+    #     · 开关 **没设**       → 保留 老 行为 (只 "出片后" 还; 别的 tag 跳过)
+    #     · 开关 =1           → 一律 还
+    #     · 开关 =0 (明确 关) → **谁 都 不 还** ← 出片 走 这 条
+    #   (出片 服务端 按 单 请求 的 clear_cache 字段 改 这个 开关:
+    #    clear_cache=0 → 关 上 → 缓存 留着 给 下一段 复用 → 步时 平.)
+    _env = os.environ.get("MLX_RELEASE_BUFFERS")
+    if _env is None:
+        _relall = False
+        _allow_tag = (tag == "出片后")
+    else:
+        _relall = _env.strip() not in ("0", "false", "no")
+        _allow_tag = False
+    # 单 请求 开关 (出片 服务端 按 请求 的 clear_cache 字段 调):
+    #   只 影响 tag=="出片后" (GPU 空闲 的 那个调用点) —— eval 中途 的 那些
+    #   调用点 (放 文字塔 后 等) 永远 不 受 影响 (那 里 还 buffer 会 卡 IOGPU).
+    # force=True: 调用方 明确 要求 当场 还 (池 模式 的 段间卸载 —— 段 的 临时 态
+    #   必须 真的 回 给 驱动, 否则 MLX 缓存 一路 涨: 实测 一段 就 涨 到 38.1G,
+    #   活跃 43.2G + 缓存 38.1G = 驱动 侧 89~96G → 超 78G 工作集 → 压缩器 → 每步 越 越 慢).
+    #   这个 调用点 在 GPU 排空 之后 (片子 存完 / 段 结束), 不 在 eval 中途 → 安全.
+    _want = force or _relall or _allow_tag or (tag == "出片后" and _release_after_video())
+    if not _want:
+        return {"freed_gib": 0.0, "skipped": True}
         return {"freed_gib": 0.0, "skipped": True}
     try:
         import mlx.core as mx
@@ -822,7 +923,13 @@ def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
     if not want_mem:
         # 缓存 上限 默认 **跟 内存 上限 一致** (MLX 文档). 内存闸 关了 → 缓存闸 也 一起 关,
         # 否则 会 误 设 成 8G (比 默认 严) —— 反而 又 逼 出 dealloc.
-        want_cache = False
+        # ⚠ 但 **显式 指定 了** 缓存 上限 (MLX_CACHE_LIMIT_GIB=数字) 时, 照 办:
+        #   内存闸 关着 (用 MLX 的 默认 内存上限 = 物理内存 的 75%) + 缓存闸 开着
+        #   → 总 量 被 内存 上限 挡, 缓存 又 有 自己 的 上限 → 这 才 是 我们 要 的
+        #   "活跃 43G + 缓存 ≤16G = 59G < 77.8G 工作集" (249).
+        _ck, _cv = _limit_env("MLX_CACHE_LIMIT_GIB")
+        if not (_ck == "num" and _cv and _cv > 0):
+            want_cache = False
     if not want_mem:
         mem_gib = 0.0
     if not want_cache:

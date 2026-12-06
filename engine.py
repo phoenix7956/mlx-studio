@@ -93,6 +93,28 @@ def _release_vae_default():
     return "0" if _te_bits() and _te_bits() <= 4 else "1"
 
 
+def _pool_default():
+    """段 间 卸载 的 模式: 权重 留 池 里, 还是 每段 全 卸.
+
+    "pool" (默认): **权重 (DiT/文字塔/VAE) 留 池 里** —— 只 卸 这段 的 临时 态
+                    (激活/条件向量/中间 buffer). 下一段 直接 接着 用, 不 重 装.
+    "full": 老 行为 —— 段 结束 把 模型/塔/VAE 全 卸, 下一段 从 磁盘 重 装.
+
+    ⚠⚠ 为什么 默认 改 成 pool (2026-12-06, 249 实测 + 本机 复现):
+       **每段 全量 重装 权重 = 每段 重搬 39G** → 驱动 的 分配/释放 churn 一段 一段 累积
+       → 每步 越 越 慢, 确定性 复现 (249, 05:20 和 06:09 两次 冷启, 曲线 一模一样):
+           15.7 → 22.2 → 28.2 → 31.6 → 82.4 → 122.7 秒/步 → 死等 (Device Util 0%).
+       池 里 的 权重 是 **常数** (38G), 不 随 段 数 增长 —— 内存 压力 不 累积.
+       真正 会 累积 的 是 **段 的 临时 态**, 那 一 部分 照样 每段 卸 掉 (见 unload_segment).
+    """
+    v = os.environ.get("H3M_SEGMENT_POOL", "").strip().lower()
+    if v in ("1", "true", "yes", "pool"):
+        return "pool"
+    if v in ("0", "false", "no", "full"):
+        return "full"
+    return "pool"
+
+
 def _new_text_encoder(load_vision):
     """建 文字塔 —— 有 量化 权重 就 用 量化 的 (config/tokenizer 仍然 走 原目录)."""
     from minimax_h3_mlx.text_encoder import MiniMaxH3TextEncoder
@@ -547,6 +569,113 @@ class Engine:
             gc.collect(); _free()
     def _has(self):
         return any(getattr(self,a,None) is not None for a in ("pipe","_dit","_te","_vv","_av"))
+    def unload_segment(self, hard=False):
+        """卸 掉 **这一段** 的 加载 —— 下一段 从 干净 状态 开始.
+
+        用户 的 要求 (2026-12-06): "出第三段的时候, 第一段的加载就应该卸载".
+        这 里 的 "卸载" = 段 的 权重/激活/塔/VAE **全部 释放**, 不 再 背着 上一段.
+
+        软 (hard=False, 默认) vs 硬 (hard=True):
+          软: del 引用 + gc + synchronize —— **不** clear_cache.
+              MLX 自己 把 那些 Metal buffer 留在 缓存 里 → 下一段 装 回 来 是 缓存 命中,
+              不 碰 驱动 (11-27 出片 的 行为: 3.5~3.9 秒/帧, 连跑 3 小时 不 衰减).
+          硬: 再 clear_cache + 把 buffer 还 给 驱动 —— 真正 把 显存还给 系统, 但
+              下一段 要 从 驱动 重新 申请 → 实测 249: 每步 从 27 秒 变 45~200 秒.
+
+        ⚠ 顺序 不能 反: 先 synchronize (让 GPU 把 手头 命令 跑完), 再 丢 引用.
+           反过来 = 把 还在 flight 的 buffer 抽走 → 驱动 死等 (mlx_mem.py 里 的 栈).
+        """
+        if not (self.pipe or self._has()):
+            return {"active": 0.0, "hard": False}
+        if _pool_default() == "pool":
+            return self._unload_segment_pool(hard)
+        # 先 把 pipeline 上 的 子组件 断开 (它 自己 还 持 有 引用).
+        if self.pipe is not None:
+            self.pipe.text_encoder=None
+            self.pipe.video_vae=None
+            self.pipe.audio_vae=None
+        for a in ("pipe","_dit","_te","_vv","_av"):
+            setattr(self,a,None)
+        gc.collect()
+        try:
+            import mlx.core as mx
+            if hasattr(mx,"synchronize"):
+                mx.synchronize()
+            active=mx.get_active_memory()/1073741824.0
+        except Exception:
+            active=0.0
+        gc.collect()
+        if hard:
+            try:
+                import mlx_mem
+                # ⚠ force=True: **必须** 当场 把 缓存 buffer 还 给 驱动 —— 不还,
+                #   驱动 侧 的 分配 一路 涨 (249 实测 71.5G), GPU 就 被 钉 在 低功耗 态
+                #   (空闲 时 也 只有 3 TFLOPS; 停 掉 服务 立刻 回 83 TFLOPS).
+                #   段 结束 这时 GPU 已经 排空 → 不 会 卡 IOGPU finalize.
+                mlx_mem.release_buffers("卸 一段 后", force=True)
+            except Exception:
+                pass
+        try:
+            import mlx.core as mx
+            print("[engine] 一段 已 卸 (软=%s, MLX 活跃 %.1fG)"
+                  % (not hard, active), file=sys.stderr, flush=True)
+        except Exception:
+            pass
+        return {"active": active, "hard": bool(hard)}
+
+    def _unload_segment_pool(self, hard=False):
+        """池 模式: 权重 留 池 里, 只 卸 这段 的 临时 态.
+
+        用户 的 要求 (2026-12-06): "出第三段的时候, 第一段的加载就应该卸载".
+        池 模式 里 被 卸 掉 的 是 **这段 的 临时 态** —— 激活 / 条件向量 / 中间 buffer:
+        段 一 出完 就 放 掉, 下一段 不 再 背着 它 (这 一 部分 才是 会 一段 一段 累积 的).
+
+        ⚠⚠ 权重 (DiT 22.8G + 文字塔 15.3G + VAE 9.7G) 留在 池 里, **不** 每段 重装:
+           显存 工作集 只有 78G, 而 权重 38G + 段 的 激活 ~13G 已经 站 了 一半 ——
+           每段 重装 权重 = 再 搬 39G, **装 不 下**, 而且 那个 分配/释放 churn 会 让
+           每步 越 越 慢 (249, 12-06 实测: 15.7 → 22.2 → 28.2 → 31.6 → 82.4 →
+           122.7 秒/步 → 死等; 05:20 和 06:09 两次 冷启, 曲线 一模一样).
+           池 里 的 权重 是 **常数**, 不 随 段 数 增长 —— 内存 压力 不 累积.
+
+        ⚠ 缓存 (MLX 留着 释放 掉 的 Metal buffer) **要 当场 还 给 驱动** —— 否则 一段
+           就 把 缓存 撑 到 38G (见 下), 机器 直接 被 推进 压缩器.
+           H3M_POOL_KEEP_CACHE=1 可以 保留 缓存 (A/B 用: 保留 = 下一段 复用, 快,
+           但 缓存 会 涨; 不 保留 = 稳).
+        """
+        keep_cache = os.environ.get("H3M_POOL_KEEP_CACHE", "0").strip() in ("1", "true", "yes")
+        # 1) 先 让 GPU 把 手头 的 命令 跑完 (顺序 不能 反: 先 丢 引用 会 把 还在 flight
+        #    的 buffer 抽走 → 驱动 死等).
+        try:
+            import mlx.core as mx
+            if hasattr(mx,"synchronize"):
+                mx.synchronize()
+        except Exception:
+            pass
+        gc.collect()
+        # 2) 段 的 临时 态: generate() 返回 时 就 没 了 引用 —— 这里 只是 兜 底 gc.
+        #    ⚠ 但 **缓存 必须 当场 还 给 驱动** —— 这是 12-06 本机 实测 的 头号 元凶:
+        #       一段 跑完, MLX 缓存 从 1.7G 涨 到 **38.1G** (DiT 循环 的 临时 buffer
+        #       释放 之后 全 赖 在 缓存 里), 活跃 43.2G + 缓存 38.1G = 驱动 侧 89~96G
+        #       → 超 78G 的 工作集 → macOS 压缩器 接管 → **每步 从 11.4 秒 爬到 23.4 秒**
+        #       (本机, 6 段 连续 实测 的 第 1 段; 249 同一个 现象: 15.7 → 82 → 122 秒).
+        #       还 的 时刻 是 GPU 排空 之后 (片子 已经 存完) → 不会 卡 IOGPU finalize.
+        #    权重 (池) 不 受 影响: 释放 的 只是 **缓存 里 的 空闲 buffer**, 活跃 的 权重 不 动.
+        if not keep_cache:
+            try:
+                import mlx_mem
+                mlx_mem.release_buffers("卸 一段 后", force=True)
+            except Exception:
+                pass
+        try:
+            import mlx.core as mx
+            act = mx.get_active_memory() / 1073741824.0
+            cac = mx.get_cache_memory() / 1073741824.0
+            print("[engine] 一段 已 卸 (池 模式: 权重 留 池, 活跃 %.1fG 缓存 %.1fG)"
+                  % (act, cac), file=sys.stderr, flush=True)
+            return {"active": act, "cache": cac, "hard": bool(hard), "pool": True}
+        except Exception:
+            return {"active": 0.0, "cache": 0.0, "hard": bool(hard), "pool": True}
+
     def generate(self, prompt, seconds=5.0, steps=8, seed=0, height=None, width=None,
                  images=None, keyframe_anchors=(), ref_images=None):
         """出片.
