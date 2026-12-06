@@ -508,7 +508,7 @@ export H3M_PORT_DIR="$HOME/.ours/vendor/minimax-h3_mlx_src"
 export H3M_KREA_DIR="$HOME/.ours/vendor/krea2_engine_src"
 export H3M_KREA_DIR_W="$HOME/.ours/models/Krea-2-Turbo-MLX-Serve-mixed-4-8"
 export H3M_MLX_ROOT="$H3_ROOT"
-export H3M_QUANT_DIR="$HOME/.ours/quant/h3-mlx-4bit"
+export H3M_QUANT_DIR="$HOME/.ours/quant/h3-mlx-4bit-v2"
 export PATH="/opt/homebrew/bin:$HOME/.ours/bin:/usr/local/bin:\$PATH"
 export MLX_NODE_ROLE=local
 export ACE_MAX_DURATION=\${ACE_MAX_DURATION:-480}
@@ -554,10 +554,14 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      · wired 钉 68G vs 不钉: 11-30 说 钉 着 好 (压缩器 0.2G / 31.5 秒/步),
 #        但 11-27 那 套 (不钉) 是 **唯一 跑 过 30 镜 / 3 小时 / 全平** 的 配置,
 #        且 12-01 挤 完 缓存 后 压缩器 只 0.6G (不钉 也 够 用) → 取 11-27 原样.
-#   6) MLX_RELEASE_BUFFERS=0 (新增, 默认 关): 出片 后 把 MLX 缓存 (46G) 还 给 系统.
-#      ⚠ 同 一 个 病: 每 条 请求 结束 就 **大 dealloc** 一 次 → 下一 条 请求 的
-#      DiT 第一步 死等 (12-01 16:28 实测: 开 着 → 新进程 第一 步 就 139 秒).
-#      每 步 还 (MLX_RELEASE_BUFFERS_STEP=1) 更 糟 (26.6 → 72.5 秒/步).
+#   6) MLX_RELEASE_BUFFERS=0 (12-06 定案, **默认 关**): 出片 后 **不** 把 MLX 缓存
+#      当场 还 给 驱动.
+#      · 开 着 (每 条 请求 结束 就 大 dealloc 一次) → 下一 条 要 从 驱动 重新 映射
+#        → 实测 每步 16.2 → 26.4 → 28 → 41.5 秒 (12-06 249 实测, 越 跑 越 慢),
+#        而且 还 buffer 的 时刻 可能 正在 eval → IOGPU finalize 死等.
+#      · 关 着 → 下一段 装 回 来 是 缓存 命中 (不 碰 驱动) → 步时 平.
+#      · 缓存 不会 无限 涨: 段 间 卸载 (下面 MLX_UNLOAD_AFTER_VIDEO) 把 段 的
+#        张量 全 释放, 缓存 复用 同一批 buffer, 峰值 不 翻倍 (实测 峰值 70G 不变).
 #   7) ⚠⚠⚠ 死等 (IOGPU 挂死) —— 比 内存 更 致命 的 一个 状态 (249, 12-01 15:16 复现):
 #      症状: 每步 160~190 秒, 同时 ioreg "Device Utilization %"=0、进程 CPU ~0%
 #            → GPU **完全 没在 算**, 进程 在 等 驱动 (IOGPU finalize 死等).
@@ -570,11 +574,10 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 # ============================================================
 export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-1}
 export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-0}
-# H3M_NOCACHE_MODE=ram: 权重 **自己 顺序 读 进 内存** (F_NOCACHE) 再 喂 给 mlx ——
-#   macOS 的 F_NOCACHE 只 对 **顺序读** 有效, 而 mlx 读 safetensors 是 跳跃读
-#   (先 header, 再 按 每个 tensor 的 偏移 跳着 读) → 直接 把 fd 给 mlx 的话,
-#   文件页缓存 里 照样 会 留 一 份 39G 的 权重 (RAM 里 就 有 **两份** 权重) →
-#   96G 的 机 被 逼进 压缩器 → 每步 从 16 秒 变 100+ 秒 (249, 12-06 实测).
+# 2026-12-06: 权重 走 内存 (顺序读 + F_NOCACHE) —— 文件页缓存 里 不留 第二 份 权重.
+#   F_NOCACHE 只 对 顺序读 有效; mlx 读 safetensors 是 跳跃读, 所以 只能 自己
+#   顺序 读 进 内存 再 喂 给 mlx (见 vendor/minimax-h3_mlx_src/minimax_h3_mlx/mlx_io.py).
+#   实测 (249): 顺序读 + F_NOCACHE -> 文件页缓存 +0.00 GB; 跳跃读 -> +4.61 GB.
 export H3M_NOCACHE_MODE=\${H3M_NOCACHE_MODE:-ram}
 export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}
 export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
@@ -582,22 +585,22 @@ export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
 export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
 export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-0}
-# ===== 段 间 纪律 (2026-12-06 定案) =====
-#   9) H3M_SEGMENT_POOL=pool: 段 结束 只 卸 **这段 的 临时 态** (激活/条件向量/buffer),
-#      权重 (DiT+文字塔+VAE) 留 池 里 —— 每段 重搬 39G 会 让 分配/释放 churn 一段 一段
-#      累积 → 每步 越 越 慢 (249 实测 15.7 → 122.7 秒/步, 两次 冷启 曲线 一模一样).
-#   10) H3M_POOL_KEEP_CACHE=0: 段 结束 **当场 把 MLX 缓存 还 给 驱动** ——
-#      不还 → 一段 就 把 缓存 撑 到 38.1G, 撞 78G 工作集 → 压缩器 → 每步 越 越 慢.
-#   11) MLX_UNLOAD_AFTER_VIDEO=1: 每 条 片子 结束 都 卸 一段 (老板 的 要求:
-#      "出第三段的时候, 第一段的加载就应该卸载").
-#   12) MLX_VIDEO_COOLDOWN_S / MLX_VIDEO_WINDOW_IDLE_S: GPU **持续满载** 会 进
-#      低功耗 状态 (249 实测 满载 20 秒 → 6.1 TFLOPS, 空载 150 秒 → 97.7 TFLOPS) ——
-#      片 之间 冷却 + 窗口 之间 空 一会儿 → 每 段 都 从 boost 起跑.
-export H3M_SEGMENT_POOL=\${H3M_SEGMENT_POOL:-pool}
-export H3M_POOL_KEEP_CACHE=\${H3M_POOL_KEEP_CACHE:-0}
+# 2026-12-06 补充 (见 上 面 6)~9) 条):
+#   · 段 间 卸载 (默认 开; 单 请求 可 用 unload_segment 字段 覆盖).
+#     软卸 = del 引用 + gc, **不** clear_cache → MLX 把 buffer 留在 缓存 里,
+#     下一段 装 回 来 是 缓存 命中 (不 碰 驱动, 不 触发 IOGPU 死等).
+#     硬卸 (MLX_UNLOAD_SEGMENT_HARD=1) = 再 把 buffer 还 给 驱动 —— ⚠ 紧接 着 的
+#     36G 权重 装载 会 死等 (engine.load() 里 写 着 这 个 坑).
+#   · 段 间 卸载 = **每 段 都 卸** (用户 的 要求: 出第三段 的 时候, 第一段 的 加载
+#     就 应该 已经 卸载). 客户端 每 段 结束 都 传 unload_segment=1 → 服务端 把 这段
+#     的 权重/塔/VAE 全部 del + gc (软卸, 不 clear_cache) → 出下一段 时, 上一段 的
+#     加载 已经 不在 内存 里 (段 的 激活/条件态 不 再 逐段 累积 → 每步 不 再
+#     16→25→45→96→119 秒 那样 爬).
+#   · stdout 写 文件 是 块缓冲 (4KB) → 步时 日志 滞后 好几十步 → 客户端 的 卡死检测
+#     会 误杀 健康 的 请求 (12-06 实测 误杀 一次).
 export MLX_UNLOAD_AFTER_VIDEO=\${MLX_UNLOAD_AFTER_VIDEO:-1}
-export MLX_VIDEO_COOLDOWN_S=\${MLX_VIDEO_COOLDOWN_S:-30}
-export MLX_VIDEO_WINDOW_IDLE_S=\${MLX_VIDEO_WINDOW_IDLE_S:-120}
+export MLX_UNLOAD_SEGMENT_HARD=\${MLX_UNLOAD_SEGMENT_HARD:-0}
+export PYTHONUNBUFFERED=1
 EOF
 say "环境 文件: $ENVF"
 say "环境 文件: $ENVF"
