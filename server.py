@@ -191,6 +191,19 @@ def _gpu_serial(tag, timeout=None):
 VIDEO_COOLDOWN_S    = float(os.environ.get("MLX_VIDEO_COOLDOWN_S", "30"))   # 两 片 之间 冷却
 VIDEO_WINDOW_IDLE_S = float(os.environ.get("MLX_VIDEO_WINDOW_IDLE_S", "120")) # 窗口 之间 空 一会儿
 
+# —— 出片 的 内存 底线 (2026-12-10 加) ——
+# 背景: 12-10 02:20 又 panic 了一次 (wdog: watchdogd 91 秒 没 checkin).
+#   现场 内存: 压缩器 **35.9G** + 空闲 **13.6MB** —— 和 11-28 那 次 几乎 一模一样
+#   (11-28: 42.8G / 14.7MB). 机器 在 压缩器 里 疯狂 换页, watchdogd 拿 不 到 CPU → panic.
+#   根因 还是 老 问题: 护栏 只 在 「装 引擎」 时 查 (self._mem_guard(kind)),
+#   引擎 一旦 驻留, 后面 每 一 片 都 直接 放行 → 可以 连轴 出片, 直到 压缩器 吃 满.
+# ⚠⚠ 只 在 「开工 前 / 收工 后」 查 —— **绝 不 在 步 内 查**。
+#   11-30 那 次 被 证伪 的 是 「步 内 限速」(缓存闸 / 工作集闸), 那 套 仍然 不 要.
+#   这里 只 管 「能不能 开工」 和 「出完 要 不要 还 内存」, 不 碰 步 的 速度.
+COMPRESSOR_LIMIT_GIB = float(os.environ.get("MLX_COMPRESSOR_LIMIT_GIB", "24"))  # 压缩器 超过 这 个 就 别 再 硬 跑
+VIDEO_RUN_MIN_GIB    = float(os.environ.get("MLX_VIDEO_RUN_MIN_GIB", "8"))     # 跑 一 片 时 系统 至少 还要 有 的 可用 内存
+VIDEO_MEM_WAIT_MAX   = float(os.environ.get("MLX_VIDEO_MEM_WAIT_MAX", "600"))  # 内存 不够 时 最 多 等 多久 (秒)
+
 # ============================================================ WebSocket (WS /v1/responses)
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -268,6 +281,39 @@ def free_gib():
         return g("free")+g("inactive")
     except Exception:
         return None
+
+def mem_stat():
+    """一次 读 全 vm_stat —— 返回 各类 内存 (GiB).
+
+    注意 "Pages occupied by compressor" (当前 压缩器 里 压 着 多少) 和
+    "Pages stored in compressor" (历史 累计) 是 两 个 数, 这里 要 的 是 前 者.
+    """
+    try:
+        o=subprocess.check_output(["vm_stat"],text=True)
+    except Exception:
+        return None
+    def g(k):
+        for ln in o.splitlines():
+            if ln.startswith(k):
+                try: return int(ln.split(":")[1].strip().rstrip("."))*16384/1073741824
+                except Exception: return 0.0
+        return 0.0
+    return {
+        "free":       g("Pages free"),
+        "inactive":   g("Pages inactive"),
+        "purgeable":  g("Pages purgeable"),
+        "compressor": g("Pages occupied by compressor"),
+    }
+
+def avail_gib():
+    """真正 能 拿来 用 的 内存 (GiB) = 空闲 + 可回收 (file-backed inactive) + purgeable.
+
+    不 把 压缩器 算 进 来 —— 压缩器 里 的 数据 要 先 解压 才 用 得 上, 算 余量 会 太 乐观.
+    free_gib() 是 给 界面 看 的 (老 口径: 空闲 + inactive), 这里 是 给 护栏 用 的.
+    """
+    m = mem_stat()
+    if not m: return None
+    return m["free"] + m["inactive"] + m["purgeable"]
 
 _gpu_cache = {"t": 0.0, "v": None}
 
@@ -536,6 +582,69 @@ class Srv:
             print("[video] 冷却 %.0f 秒 (GPU 降功耗 要 恢复)" % rem,file=sys.stderr,flush=True)
             time.sleep(rem)
 
+    def _video_mem_guard(self):
+        """出片 **前** 的 内存 底线 —— 只 在 开工 前 查, 绝 不 在 步 内 查.
+
+        12-10 的 panic 现场: 压缩器 35.9G / 空闲 13.6MB —— 和 11-28 几乎 一模一样.
+        老 护栏 只 在 「装 引擎」 时 看 一次 内存 (self._mem_guard); 引擎 一旦 驻留,
+        后面 每 一 片 都 直接 放行 → 可以 连轴 出片, 直到 压缩器 吃 满 → 机器 颠簸 →
+        watchdogd 90 秒 拿 不 到 CPU → 内核 panic (wdog) → 自动 重启 → FileVault 锁屏.
+
+        现在 每 一 片 开工 前 都 查:
+          · 可用 内存 (空闲 + 可回收 inactive + purgeable, **不 算 压缩器**)
+            —— 模型 没 装 要 够 25G+reserve, 装 着 了 也要 有 跑片 的 余量
+          · 压缩器 有没有 已经 胖 到 该 让 系统 缓 一 缓
+        不 够 就 等 (最多 VIDEO_MEM_WAIT_MAX 秒), 期间 顺手 把 视频 引擎 卸 了 放 出 ~38G;
+        等 不 来 就 明确 拒绝 —— 宁可 少 出 一 片, 也 别 拖 死 机器.
+        """
+        need = ENGINE_WEIGHT_GIB.get("video", 25)
+        reserve = self.os_reserve_gib or 0
+        t0 = time.time()
+        unloaded = False
+        while True:
+            m = mem_stat()
+            if not m:
+                return                      # 读 不 到 vm_stat → 不 拦 (老 行为)
+            avail = m["free"] + m["inactive"] + m["purgeable"]
+            loaded = self.engines.get("video") is not None
+            # 模型 已经 驻留 → 不 用 再 给 它 留 25G; 只 要 系统 还有 喘气 的 余量
+            need_now = (need + reserve) if not loaded else VIDEO_RUN_MIN_GIB
+            bad = []
+            if avail < need_now:
+                bad.append("可用内存只有 %.0fG (需要 %dG)" % (avail, need_now))
+            if m["compressor"] > COMPRESSOR_LIMIT_GIB:
+                bad.append("压缩器已经吃到 %.0fG (上限 %gG), 系统正在颠簸"
+                           % (m["compressor"], COMPRESSOR_LIMIT_GIB))
+            if not bad:
+                return
+            # 自愈: 这 时 没 在 出片 (视频 锁 在 手 里), 把 视频 引擎 卸 了 放 出 ~38G 再等
+            if loaded and not unloaded and not self._video_busy:
+                self.unload("video")
+                unloaded = True
+            if time.time() - t0 > VIDEO_MEM_WAIT_MAX:
+                raise MemGuardError(
+                    "内存不够 出片: %s。已等 %d 秒 还是 不够 —— 先 等 一会儿, "
+                    "或去「模型」页卸载别的模型。" % ("；".join(bad), int(VIDEO_MEM_WAIT_MAX)))
+            time.sleep(10)
+
+    def _video_mem_relief(self):
+        """出完 一 片: 压缩器 已经 胖 到 危险 → 把 视频 引擎 卸 了, 把 内存 还 给 系统.
+
+        12-10 的 现场 说明 这 一步 很 关键: 出完 一 片 之后 MLX 的 活跃 内存 还 占 着 38G,
+        下一 片 又 顶 上去, 压缩器 越 吃 越 大, 最后 watchdogd 饿死 → panic.
+        只 在 「超过 上限」 时 才 动 —— 正常 情况 绝对 不 碰 引擎, 免得 影响 下一片 的 速度.
+        """
+        try:
+            m = mem_stat()
+            if not m: return
+            if m["compressor"] <= COMPRESSOR_LIMIT_GIB: return
+            if self.engines.get("video") is None: return
+            print("[video] 压缩器 %.0fG (上限 %gG) —— 卸 视频 引擎, 把 内存 还 给 系统"
+                  % (m["compressor"], COMPRESSOR_LIMIT_GIB), file=sys.stderr, flush=True)
+            self.unload("video")
+        except Exception as e:
+            print("[video] 内存 回收 失败: %r" % (e,), file=sys.stderr, flush=True)
+
     def _do_video(self,q,done=None):
         sid=q.get("session",[None])[0]
         hold=sid is not None and self.session_active(sid)
@@ -553,6 +662,9 @@ class Srv:
             with _gpu_serial("出片"):
                 # GPU 降功耗 恢复: 上一 片 跑 完 让 GPU 满载 过 → 下一 片 先 等它 回 boost
                 self._video_cooldown()
+                # 内存 底线: 开工 前 查 (不 在 步 内 查). 不够 就 等 / 卸 引擎 / 拒绝.
+                #   12-10 的 panic 就是 缺 这一 步: 压缩器 35.9G / 空闲 13.6MB → wdog panic.
+                self._video_mem_guard()
                 self._video_busy=True
                 # 视频 模型 (h3-4bit / wan2-ti2v-5b) —— 决定 用 哪个 引擎
                 mid=(q.get("model") or [None])[0]
@@ -672,6 +784,8 @@ class Srv:
                     pass
         finally:
             self._video_busy=False
+            # 收工: 压缩器 太 胖 就 把 视频 引擎 卸 了, 把 内存 还 给 系统 (只 在 超 上限 时)
+            self._video_mem_relief()
             # 下一 片 先 缓 一 缓 (让 GPU 从 满载 降功耗 状态 里 回 来)
             self._video_cooldown_until=time.time()+VIDEO_COOLDOWN_S
             self.video_lock.release()
@@ -1561,7 +1675,10 @@ class H(BaseHTTPRequestHandler):
             self._serve_file(path)
             return
         if p=="/health":
-            fr=free_gib(); self._j({"status":"ok","node":NODE,"loaded":self.srv.loaded_engines(),"idle_s":getattr(self.srv,"idle_evict_secs",IDLE_S),"route":route_now(),"free_gib":round(fr,1) if fr is not None else None})
+            fr=free_gib(); av=avail_gib(); ms=mem_stat()
+            self._j({"status":"ok","node":NODE,"loaded":self.srv.loaded_engines(),"idle_s":getattr(self.srv,"idle_evict_secs",IDLE_S),"route":route_now(),"free_gib":round(fr,1) if fr is not None else None,
+                      "avail_gib":round(av,1) if av is not None else None,
+                      "mem":{k:round(v,1) for k,v in ms.items()} if ms else None})
         elif p=="/unload":
             self.srv.unload(); self._j({"unloaded":True,"loaded":[]})
         elif p=="/video":
@@ -1649,6 +1766,11 @@ class H(BaseHTTPRequestHandler):
             lines.append(f'mlx_studio_gen_bytes {m["gen_bytes"]}')
             lines.append(f'mlx_studio_rss_bytes {int(m["rss_gib"]*1073741824)}')
             lines.append(f'mlx_studio_free_gib {m["free_gib"]}')
+            av=avail_gib(); ms=mem_stat()
+            if av is not None:
+                lines.append(f'mlx_studio_avail_gib {round(av,2)}')
+            if ms:
+                lines.append(f'mlx_studio_compressor_gib {round(ms["compressor"],2)}')
             for k in m["engines"]:
                 lines.append(f'mlx_studio_engine_loaded{{engine="{k}"}} 1')
             body=("\n".join(lines)+"\n").encode()

@@ -7,7 +7,7 @@
 跑法 (先 source 本机 env.sh, 并 让 H3M_PORT_DIR 指 到 本 仓库 的 vendor):
     source ~/.ours/mlx_server/env.sh
     export H3M_PORT_DIR="$PWD/vendor/minimax-h3_mlx_src"
-    /Users/feng/.venvs/mtx/bin/python tools/test_segment_pool.py --segments 3 --gap 30
+    ~/.venvs/mtx/bin/python tools/test_segment_pool.py --segments 3 --gap 30
 
 输出 (每 段 一 行):
     段 N: 每步 [..] 均 x.x 秒 | 活跃 xG 缓存 xG | 文件页缓存 xG | 可用 xG
