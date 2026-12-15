@@ -53,6 +53,14 @@ def save_wav(path: str | Path, audio: np.ndarray, sample_rate: int) -> Path:
     audio = np.asarray(audio, dtype=np.float32)
     if audio.ndim == 1:
         audio = audio[None]
+    # ⚠ 2026-12-09 修: 有的 引擎 (Wan2) 给 的 是 (samples, channels) 而不是
+    #   (channels, samples) —— 之前 一律 当 (channels, samples) 处理, 于是
+    #   nchannels = samples 数 (几万), 写 WAV 头 时 ushort 溢出:
+    #     struct.error: ushort format requires 0 <= number <= 65535
+    #   判据: 声道 数 几乎 不可能 超过 8; 样本 数 一定 远大于 声道 数.
+    #   所以 若 第 0 维 远大于 第 1 维, 就 当 (samples, channels) 转置回来.
+    if audio.ndim == 2 and audio.shape[0] > 8 and audio.shape[1] <= 8:
+        audio = audio.T
     clipped = np.clip(audio, -1.0, 1.0)
     # Interleave channels, which is what WAV expects.
     pcm = (clipped.T * 32767.0).astype("<i2")

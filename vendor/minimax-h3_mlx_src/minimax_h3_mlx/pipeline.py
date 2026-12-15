@@ -256,6 +256,7 @@ class MiniMaxH3Pipeline:
         self,
         prompt: str,
         duration_seconds: float = 5.0,
+        num_frames: int | None = None,
         aspect: tuple[int, int] = (16, 9),
         num_inference_steps: int = 16,
         seed: int = 0,
@@ -271,6 +272,10 @@ class MiniMaxH3Pipeline:
 
         Args:
             duration_seconds: 5 to 15; snapped up to the ``17n + 5`` frame grid the VAE encodes.
+            num_frames: 显式 指定 帧数 (链式 长片 用 —— 每个 窗口 的 帧数 要 **精确**,
+                不能 靠 duration_seconds 反推, 否则 每个 窗口 都会 向上 取整 到 17n+5,
+                一条 5 秒 的 片 会被 撑 成 6.5 秒, 白 跑 30% 的 算力).
+                仍然 会 对齐 到 17n+5 网格 (VAE 硬性 要求), 但 **不 再 额外 往上 撑**.
             num_inference_steps: the weights are CFG-distilled, so each step is one forward.
             keyframe_anchors: ``"first"`` / ``"last"`` per conditioning keyframe, in packed order.
             ref_images: 参考图 (只 进 文本塔 的 视觉块, 不 当 关键帧 条件).
@@ -295,7 +300,11 @@ class MiniMaxH3Pipeline:
             height, width = resolve_canvas_size(*aspect)
         elif height % 32 or width % 32:
             raise ValueError(f"`height` and `width` must be multiples of 32, got {height}x{width}.")
-        num_frames = align_num_frames(int(round(duration_seconds * FPS)))
+        if num_frames is not None:
+            # 显式 帧数 (链式 长片): 直接 对齐 到 17n+5, **不 再** 从 秒数 反推.
+            num_frames = align_num_frames(int(num_frames))
+        else:
+            num_frames = align_num_frames(int(round(duration_seconds * FPS)))
         num_latent_frames = video_latent_num_frames(num_frames)
         ratio = self._spatial_ratio
         latent_height, latent_width = height // ratio, width // ratio
