@@ -92,6 +92,22 @@ for f in "$CORE"/*.py; do
   [ "$f" = "$RUNTIME/$b" ] && continue      # 同 一个 文件 (就地 重装) —— 别 cp, 会 报 identical 而 中断
   cp "$f" "$RUNTIME/" 2>/dev/null || true
 done
+# —— ACE 出歌 服务 的 包装层 (串行锁 + attention 选型 纠正) ——
+# 放 在 **单独 的 ace-bridge 目录**, 不 放 RUNTIME —— 因为 RUNTIME 里 有 一个
+# 空 的 kernels/ 目录, 一旦 那个 目录 进了 sys.path, `import kernels` 会 假 成功
+# (PEP 420 namespace package) → ACE 误选 kernels-community/flash-attn3 →
+# transformers 没 注册 这个 名字 → **每首歌 都 在 生成 时 炸** (2026-12-06 实测).
+# ace_serial_app.py 自己 用 importlib 按 文件 路径 加载 mlx_mem, 不 依赖 PYTHONPATH.
+if [ -f "$CORE/ace_serial_app.py" ]; then
+  mkdir -p "$OURS/ace-bridge"
+  cp "$CORE/ace_serial_app.py" "$OURS/ace-bridge/" 2>/dev/null || true
+fi
+# —— 删掉 RUNTIME 里 的 空 kernels/ 目录 (2026-12-06) ——
+# 它 是 2026-11-05 不知道 谁 建 的 空目录. 只要 RUNTIME 在 sys.path 上, Python 就
+# 把它 当 PEP 420 **namespace package** → `import kernels` 假 成功 → 任何 判断
+# "flash-attn3 装 了 没" 的 代码 都 会 误判 (ACE 就 中 了 招).
+# 空目录 本来 就 没 用, 直接 删.
+[ -d "$RUNTIME/kernels" ] && [ -z "$(ls -A "$RUNTIME/kernels" 2>/dev/null)" ] && rmdir "$RUNTIME/kernels" 2>/dev/null
 for f in model_catalog.json; do
   [ -f "$CORE/$f" ] || continue
   [ "$CORE/$f" = "$RUNTIME/$f" ] && continue
@@ -526,13 +542,15 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      一个 block (~2G), 而不是 50 个 block 的 中间量 (~82G).
 #      关 掉 = 慢 3~4 倍 + 把 机器 推进 压缩器 (每步 34 秒 → 204 秒).
 #      ⚠ 11-30 回滚 时 误 把它 设 成 0 —— 那 等于 关 掉 内存 墙 的 唯一 解药.
-#   3) H3M_PURGE_FILE_CACHE=0 (12-06 05:48 改, 原来 是 1): **不** 再 挤 文件页缓存.
-#      原来 的 理由 (12-01): MLX 装 权重 = 拷进 Metal buffer (44G) + 权重 文件 赖 在
-#      文件页缓存 (38G) = 82G / 96G → macOS 压缩 显存 → 每步 30 秒 变 111~207 秒.
-#      ✅ 那 个 前提 现在 **不 成立** 了: 12-06 权重 改 用 F_NOCACHE 顺序读
-#      (H3M_NOCACHE_MODE) → 文件页缓存 里 **不留 第二 份 权重** (实测 +0.00 GB),
-#      文件页缓存 只 剩 3.5~8G → 挤它 **挤 不出 什么** (实测: 分配 30G 只 挤掉 1.4G),
-#      而 这 "分配 30G 脏页" 本身 就 是 把 机器 推进 压缩器 的 那 一 推 → 关掉.
+#   3) H3M_PURGE_FILE_CACHE=1: 装完 模型 **把 文件页缓存 挤掉** (mlx_mem.purge_file_cache,
+#      不 需要 root, 分 2G 一步 制造 压力, 内核 回收 干净 文件页 1:1).
+#      ⚠⚠ 这 是 整 条 链 的 病根:
+#         MLX 装 权重 = 拷进 Metal buffer (44G) + 权重 文件 赖 在 文件页缓存 (38G)
+#         = 82G / 96G → macOS 只好 压缩 显存 (压缩器 涨 到 10G) → 权重 被 压 →
+#         GPU 每 读 一次 权重要 CPU 解压 → 每步 30 秒 变 111~207 秒.
+#      ✅ 2026-12-01 15:21 在 249 实测 (干净机器): 36.6G → 7.4G, 压缩器 只 0.6G,
+#         显存 **没被压** —— 挤缓存 这 一步 是 **必须** 的, 而且 要 在 **装完 模型
+#         立刻** 做 (机器 已经 压缩 过 的 显存, 挤完 也 回 不 来 了).
 #   4) H3M_RELEASE_TE=0 / H3M_RELEASE_VAE=0: 文字塔 / VAE **常驻, 不 放**.
 #      ⚠⚠ 12-01 定案: "放 掉" 本身 就 是 **死等 的 触发 条件** —— 引擎 自己 的 注释
 #      (engine.py `_release_vae_default`) 就 写 着:
@@ -571,27 +589,18 @@ export H3M_TE_QUANT_DIR="$HOME/.ours/quant/h3-te-4bit"
 #      → 步时 >100 秒 (2026-12-01 10:12 用 107 帧 窗口 实测: 第 1 步 就 848 秒).
 # ============================================================
 export H3M_BLOCK_EVAL=\${H3M_BLOCK_EVAL:-1}
+export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-0}
 # 2026-12-06: 权重 走 内存 (顺序读 + F_NOCACHE) —— 文件页缓存 里 不留 第二 份 权重.
 #   F_NOCACHE 只 对 顺序读 有效; mlx 读 safetensors 是 跳跃读, 所以 只能 自己
 #   顺序 读 进 内存 再 喂 给 mlx (见 vendor/minimax-h3_mlx_src/minimax_h3_mlx/mlx_io.py).
 #   实测 (249): 顺序读 + F_NOCACHE -> 文件页缓存 +0.00 GB; 跳跃读 -> +4.61 GB.
-# 2026-12-06 06:5x 定案 (本机 6 段 连续 实测): **ram** (顺序读 + F_NOCACHE).
-#   ⚠ fd 模式 (把 fd 直接 给 mlx) **不 行**: F_NOCACHE 对 跳跃读 无效 → 39G 权重 全 留 在
-#     文件页缓存 → 内存 里 两份 权重 (39G 页缓存 + 43G 活跃) → 驱动 侧 89~96G → 超 工作集.
-#   ram 模式 的 那 一 份 RAM 缓冲 是 **临时 的** (喂 完 mlx 立刻 放, 见 mlx_io.py
-#   的 _RamFile.release) → 装载 峰值 = MLX 那 一 份 (43G) + 一个 分片 (≤10.4G) ≈ 50G.
 export H3M_NOCACHE_MODE=\${H3M_NOCACHE_MODE:-ram}
-# 2026-12-06 05:48 改: **0** —— 不 再 "分配 30~48G 脏页" 去 挤 文件页缓存.
-#   那 一 步 本身 就 是 把 机器 推进 压缩器 的 那 一 推 (249 实测: 分配 30G 只 挤掉 1.4G).
-export H3M_PURGE_FILE_CACHE=\${H3M_PURGE_FILE_CACHE:-0}
 export H3M_RELEASE_TE=\${H3M_RELEASE_TE:-0}
 export H3M_RELEASE_VAE=\${H3M_RELEASE_VAE:-0}
 export MLX_CACHE_LIMIT_GIB=\${MLX_CACHE_LIMIT_GIB:-off}
 export MLX_MEM_LIMIT_GIB=\${MLX_MEM_LIMIT_GIB:-off}
 export MLX_WIRED_LIMIT_GIB=\${MLX_WIRED_LIMIT_GIB:-0}
 export MLX_RELEASE_BUFFERS=\${MLX_RELEASE_BUFFERS:-0}
-export H3M_SEGMENT_POOL=\${H3M_SEGMENT_POOL:-pool}
-export H3M_POOL_KEEP_CACHE=\${H3M_POOL_KEEP_CACHE:-0}
 # 2026-12-06 补充 (见 上 面 6)~9) 条):
 #   · 段 间 卸载 (默认 开; 单 请求 可 用 unload_segment 字段 覆盖).
 #     软卸 = del 引用 + gc, **不** clear_cache → MLX 把 buffer 留在 缓存 里,
@@ -719,6 +728,26 @@ if [ -x "$VENV_MCP/bin/python" ] && "$VENV_MCP/bin/python" -c "import mcp" >/dev
    && [ -f "$RUNTIME/tools/register_mcp.py" ]; then
   say "挂 agent (MCP) …"
   "$VENV_MCP/bin/python" "$RUNTIME/tools/register_mcp.py" --command "$OURS/bin/mlx-mcp" 2>&1 | sed 's/^/   /' || true
+fi
+
+# —— 全局串行 体检 (硬要求: 所有 事 都 必须 串行) ——
+# 11-30 那 次 回滚 把 server.py 整个 换成 旧 版, **顺手 把 全局 GPU 锁 删 了**,
+# 之后 一路 正常, 直到 12-06 上午 四个 压测 进程 并行 吃 221G → **内核 panic**.
+# 文档 写 着 "机器强制", 但 之前 **没有 任何 检查** —— 锁 能 被 悄悄 删掉,
+# 要 到 下次 崩 了 才 知道. 现在 部署 完 立刻 体检:
+# 锁 少 一处 / 内存 被 封顶 / 出现 launchctl submit → **当场 报错**.
+if [ -f "$RUNTIME/tools/check_serial.py" ]; then
+  say "体检: 全局串行 …"
+  if _ser_out="$("$PY" "$RUNTIME/tools/check_serial.py" --root "$RUNTIME" 2>&1)"; then
+    _ser_rc=0
+  else
+    _ser_rc=$?
+  fi
+  printf '%s\n' "$_ser_out" | sed 's/^/   /'
+  if [ "$_ser_rc" != "0" ]; then
+    say "✗✗ 全局串行 体检 **不通过** —— 这 台 机器 上 有 入口 没 被 锁 管住"
+    say "   (硬要求: 所有 事 都 必须 串行. 详情 见 上面 的 违规项)"
+  fi
 fi
 
 cat <<EOF

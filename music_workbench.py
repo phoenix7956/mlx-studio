@@ -33,6 +33,24 @@ import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# ===== 全局 GPU 串行 锁 (2026-12-06) =====
+#   用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
+#   出歌 有 三 条 路, 锁 要 **按 "谁 真正 干 GPU 活" 来 放**:
+#     ① 我们 自研 的 MLX 引擎 → **子进程** (music_mlx.py 起 的), 它 自己 不 拿锁
+#        → 父进程 (服务端) 拿 (就 是 这里).
+#     ② 闭源 mlx-serve App  → 外部 进程, 用户 已经 删 了; 当 外部 服务 处理 (不 拿锁).
+#     ③ ACE-Step :7861     → **它 自己 拿** 那把 锁 (ace_serial_app.py 包装 层),
+#        所以 这里 **绝对 不能** 再 拿 —— 两边 都 拿 = 死等.
+def _gpu_lock(tag, timeout=3600.0):
+    """全局 GPU 排他锁 —— 拿不到 就 等 (出片 可能 跑 几十分钟)."""
+    try:
+        import mlx_mem
+    except Exception as e:
+        # 拿不到 锁模块 → 宁可不 出歌, 也 不要 "无锁 的 出歌" (串行 是 硬 要求).
+        raise RuntimeError("导入 mlx_mem 失败 (%r) —— 全局 串行 锁 不可用" % (e,))
+    return mlx_mem.gpu_lock(tag, timeout=timeout)
+
+
 # 我们 自研 的 MLX 出歌 引擎 (ACE-Step 1.5 · 纯 MLX) —— 主 路.
 # 代码/权重 都在 本机 (~/.ours/ace-step-engine, ~/.ours/models/ace-step-mlx), 不 依赖 闭源.
 try:
@@ -308,12 +326,15 @@ def generate(payload, out_dir=None, timeout=1200):
                 # UI 下拉 选 的 出歌 模型 —— 只 认 我们 自己 的 ("ours/...")
                 want = (payload.get("model") or "").strip()
                 ours_model = want if want.startswith("ours/") else None
-                path, msg = _OURS.generate(
-                    prompt, lyrics=lyrics, duration=dur, instrumental=instrumental,
-                    bpm=payload.get("bpm"), keyscale=payload.get("keyscale"),
-                    language=payload.get("vocal_language"), model_id=ours_model,
-                    seed=seed,
-                    timeout=timeout)
+                # ⚠ 锁 由 **父进程 (这里)** 拿 —— 我们 的 引擎 是 子进程, 自己 不 拿.
+                #   (ACE 兜底 那 条 路 不 在 这里 加锁 —— ACE 服务 自己 拿, 两边 都 拿 会 死等.)
+                with _gpu_lock("出歌"):
+                    path, msg = _OURS.generate(
+                        prompt, lyrics=lyrics, duration=dur, instrumental=instrumental,
+                        bpm=payload.get("bpm"), keyscale=payload.get("keyscale"),
+                        language=payload.get("vocal_language"), model_id=ours_model,
+                        seed=seed,
+                        timeout=timeout)
                 if path:
                     path = _stage_audio(path)
                     return {"ok": True, "path": path, "sec": round(time.time() - t0, 1),
@@ -683,7 +704,10 @@ def load_music(model_id=None):
         try:
             if _OURS.available():
                 mid = (model_id or "").strip()
-                ok = _OURS.start(mid if mid.startswith("ours/") else None)
+                # 装 权重 = 占 显存 → 要 跟 别的 GPU 活 排队 (串行 是 硬 要求).
+                # ⚠ 我们 的 引擎 是 **子进程**, 它 自己 不 拿 锁 → 由 父进程 (服务端) 拿.
+                with _gpu_lock("出歌-装模型"):
+                    ok = _OURS.start(mid if mid.startswith("ours/") else None)
                 out.append("我们 的 MLX 引擎: %s" % ("✅ 已 加载" if ok else "❌ 起 不 来"))
             else:
                 out.append("我们 的 MLX 引擎: ❌ 组件 不 全 (权重/代码/解释器)")

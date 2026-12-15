@@ -18,8 +18,13 @@ import os
 import random
 import struct
 import subprocess
-import outputs
 import sys
+try:
+    import mlx_paths
+except Exception:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import mlx_paths
+import outputs
 import time
 import wave
 
@@ -98,10 +103,10 @@ class EmbedEngine:
 
     CANDIDATES = [
         # 我们 自己 的 模型 目录 (优先) —— 合并 之后 的 唯一 位置
-        os.path.join(_H, ".ours/models/ace-step-mlx/Qwen3-Embedding-0.6B"),
-        os.path.join(_H, ".cache/modelscope/models/ACE-Step--Ace-Step1.5/checkpoints/Qwen3-Embedding-0.6B"),
-        os.path.join(_H, ".ours/models/Qwen3-Embedding-0.6B"),
-        os.path.join(_H, ".ours/models/mlm/Qwen3-Embedding-0.6B"),
+        mlx_paths.model_dir("ace-step-mlx", "Qwen3-Embedding-0.6B"),
+        os.path.join(mlx_paths.MODELSCOPE_CACHE, "models", "ACE-Step--Ace-Step1.5", "checkpoints", "Qwen3-Embedding-0.6B"),
+        mlx_paths.model_dir("Qwen3-Embedding-0.6B"),
+        mlx_paths.model_dir("mlm", "Qwen3-Embedding-0.6B"),
     ]
 
     def __init__(self, path=None):
@@ -159,8 +164,8 @@ class TTSEngine:
     model_id = "ours/tts"
 
     KOKORO_DIRS = [
-        os.path.expanduser("~/.ours/models/kokoro"),
-        os.path.expanduser("~/.ours/models/mlm/Kokoro-82M-8bit"),
+        mlx_paths.model_dir("kokoro"),
+        mlx_paths.model_dir("mlm", "Kokoro-82M-8bit"),
     ]
     # 稳定 的 音色 id -> (显示名, Kokoro 音色名, macOS 声音名, 语种, 性别)
     # 每个 id 都 映射 到 一个 真 的 存在 的 声音 —— 之前 所有 af_*/bf_* 都 落到 同 一个
@@ -1019,11 +1024,11 @@ class ASREngine:
     model_id = "whisper-large-v3-turbo"
 
     def _snap(self):
-        base = os.path.join(_H, ".cache/huggingface/hub/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo/snapshots")
+        base = os.path.join(mlx_paths.HF_HOME, "hub/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo/snapshots")
         if not os.path.isdir(base):
             # 「模型」页 下载 的 是 平铺 目录 (直接 model.bin), 不是 HF 缓存 的
             # snapshots/<sha>/ 布局 —— 两种 都 认.
-            flat = os.path.join(_H, ".cache/huggingface/hub/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo")
+            flat = os.path.join(mlx_paths.HF_HOME, "hub/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo")
             if os.path.isfile(os.path.join(flat, "model.bin")):
                 return flat
             return ""
