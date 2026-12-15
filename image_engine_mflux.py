@@ -13,6 +13,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from engine import _free  # noqa: E402
+import mlx_thread  # noqa: E402
 
 
 def _home():
@@ -33,6 +34,7 @@ _H = _home()
 _MODELS = {
     "z-image-turbo": {
         "dirs": [
+            os.path.join(_H, ".ours/quant/z-image-turbo-4bit"),
             os.path.join(_H, ".ours/models/z-image-turbo-mflux-q8"),
             os.path.join(_H, ".ours/models/z-image-turbo"),
             os.path.join(_H, "z-image-turbo-mflux-q8"),
@@ -49,6 +51,7 @@ _MODELS = {
     },
     "moss-image-sft": {
         "dirs": [
+            os.path.join(_H, ".ours/quant/moss-image-sft-4bit"),
             os.path.join(_H, ".ours/models/moss-image-sft-mflux-q8"),
             os.path.join(_H, ".ours/models/moss-image-sft"),
             os.path.join(_H, "moss-image-sft-mflux-q8"),
@@ -110,6 +113,15 @@ class MFluxImageEngine:
 
     # ------------------------------------------------------------- 装 / 卸
     def load(self):
+        # ⚠ 必须 跑 在 MLX 专属 线程 上 (2026-12-07):
+        #   MLX 的 scheduler 是 线程本地 的 —— 加载 时 eval 出来 的 权重 绑 在
+        #   **加载线程** 的 stream 上. 换 线程 去 生成, 新线程 找不到 那 条 stream,
+        #   mlx::core 抛 "There is no Stream(cpu, N) in current thread."
+        #   我们 的 HTTP 是 ThreadingHTTPServer (每请求 一新线程) → 不 固定 线程
+        #   的 话, 第 一次 出图 正常, 第 二次 必挂.
+        return mlx_thread.run(self._load)
+
+    def _load(self):
         if self.pipe is not None:
             return
         self._drop()
@@ -136,11 +148,15 @@ class MFluxImageEngine:
         _free()
 
     def unload(self):
-        self._drop()
+        return mlx_thread.run(self._drop)
 
     # ------------------------------------------------------------- 出图
     def generate(self, prompt, out="/tmp/mflux.png", width=1024, height=1024,
                  steps=0, seed=0):
+        return mlx_thread.run(
+            lambda: self._generate(prompt, out, width, height, steps, seed))
+
+    def _generate(self, prompt, out, width, height, steps, seed):
         self.load()
         spec = self.spec or spec_for(self.model_id)
         st = int(steps or 0) or int(spec["default_steps"])

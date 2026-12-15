@@ -12,6 +12,8 @@ for _p in (
         sys.path.insert(0, _p)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from engine import _free
+import mlx_thread
+import mlx_paths
 
 # KREA_DIR: first env override, then the two known on-disk layouts
 # (~/.ours/models/ddalcu/Krea-2-Turbo-MLX-Serve-mixed-4-8,
@@ -31,13 +33,15 @@ def _home():
 _H = _home()
 _KREA_CANDIDATES = [
     os.environ.get("H3M_KREA_DIR_W", ""),
+    # 我们 自己 量化 的 (统一 存放 位置) —— 优先
+    mlx_paths.quant_dir("krea-2-turbo-4bit"),
     # 统一 布局: 权重 直接 摊 在 ~/.ours/models/ 根下 (两台 机器 一致)
-    os.path.join(_H, ".ours/models/Krea-2-Turbo-MLX-Serve-mixed-4-8"),
-    os.path.join(_H, ".ours/models/ddalcu/Krea-2-Turbo-MLX-Serve-mixed-4-8"),
+    mlx_paths.model_dir("Krea-2-Turbo-MLX-Serve-mixed-4-8"),
+    mlx_paths.model_dir("ddalcu", "Krea-2-Turbo-MLX-Serve-mixed-4-8"),
     # 魔塔 拉 下来 的 那 一 份 (mixed-4-8, 只 ~10G —— 比 bf16 的 26G 省 内存)
-    os.path.join(_H, ".ours/models/mt/ddalcu/Krea-2-Turbo-MLX-Serve-mixed-4-8"),
-    os.path.join(_H, ".ours/models/models/krea--Krea-2-Turbo/snapshots/master"),
-    os.path.join(_H, ".ours/models/models/krea--Krea-2-Turbo"),
+    mlx_paths.model_dir("mt", "ddalcu", "Krea-2-Turbo-MLX-Serve-mixed-4-8"),
+    mlx_paths.model_dir("models", "krea--Krea-2-Turbo", "snapshots", "master"),
+    mlx_paths.model_dir("models", "krea--Krea-2-Turbo"),
 ]
 def _has_weights(d):
     """目录 里 到底 有没有 权重 —— 光 有 目录 不算数.
@@ -48,7 +52,8 @@ def _has_weights(d):
     """
     if not d or not os.path.isdir(d):
         return False
-    for n in ("transformer_mixed_4_8.safetensors", "turbo.safetensors"):
+    for n in ("transformer_4bit.safetensors", "transformer_mixed_4_8.safetensors",
+              "turbo.safetensors"):
         if os.path.isfile(os.path.join(d, n)):
             return True
     return False
@@ -65,15 +70,25 @@ class ImageEngine:
     def __init__(self):
         self.pipe=None
     def load(self):
+        # ⚠ 必须 跑 在 MLX 专属 线程 上 (2026-12-07) —— 理由 见 mlx_thread.py:
+        #   MLX 的 scheduler 是 线程本地 的, 权重 绑 在 加载线程 的 stream 上.
+        #   HTTP 是 ThreadingHTTPServer (每请求 一新线程) → 不 固定 线程 的 话,
+        #   第 一次 出图 正常, 第 二次 必挂 "There is no Stream(cpu, N) ...".
+        return mlx_thread.run(self._load)
+
+    def _load(self):
         if self.pipe: return
         # 反复 load 堆冷页防护: 先卸干净旧引用, 再 load
         self._drop()
         from krea2_engine.pipeline import Krea2Pipeline
         import os as _os
-        # Prefer mixed-4-8 if present, fall back to bf16 (turbo.safetensors)
+        # 优先 我们 自己 量化 的 4bit (最省 显存), 其次 现成 的 mixed-4-8, 最后 bf16 原版.
+        q4    = _os.path.join(KREA_DIR, "transformer_4bit.safetensors")
         mixed = _os.path.join(KREA_DIR, "transformer_mixed_4_8.safetensors")
         bf16  = _os.path.join(KREA_DIR, "turbo.safetensors")
-        if _os.path.isfile(mixed):
+        if _os.path.isfile(q4):
+            self.pipe = Krea2Pipeline(transformer_path=q4, precision="4bit", base_dir=KREA_DIR)
+        elif _os.path.isfile(mixed):
             self.pipe = Krea2Pipeline(transformer_path=mixed, precision="mixed-4-8", base_dir=KREA_DIR)
         else:
             self.pipe = Krea2Pipeline(transformer_path=bf16, precision="bf16", base_dir=KREA_DIR)
@@ -84,8 +99,12 @@ class ImageEngine:
             self.pipe=None
         _free()
     def unload(self):
-        self._drop()
+        return mlx_thread.run(self._drop)
     def generate(self, prompt, out="/tmp/krea.png", width=1344, height=768, steps=4, seed=0):
+        return mlx_thread.run(
+            lambda: self._generate(prompt, out, width, height, steps, seed))
+
+    def _generate(self, prompt, out, width, height, steps, seed):
         self.load()
         imgs=self.pipe.generate(prompt, width=width, height=height, steps=steps, seed=seed)
         imgs[0].save(out)
@@ -108,6 +127,16 @@ class ImageEngine:
         transparent   : 输出 RGBA (真 alpha 通道)
         color_transfer: 一张 图, 把 它的 色调 迁移 过来 (变体 用)
         """
+        return mlx_thread.run(
+            lambda: self._generate_advanced(
+                prompt, out, width, height, steps, seed, negative_prompt,
+                guidance, source, references, ref_weights, cond_gain,
+                strength, transparent, color_transfer, color_weight, step_callback))
+
+    def _generate_advanced(self, prompt, out, width, height, steps, seed,
+                            negative_prompt, guidance, source, references,
+                            ref_weights, cond_gain, strength, transparent,
+                            color_transfer, color_weight, step_callback):
         import numpy as np
         from PIL import Image
         import image_advanced as ia

@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 import outputs
@@ -348,12 +349,23 @@ def sse_start(h):
     h.end_headers()
 
 
+_SSE_LOCK = threading.Lock()
+
+
 def sse(h, obj):
+    """写 一 条 SSE. 返回 True=写成功 / False=**客户端 已 断开**.
+
+    ⚠ 以前 写失败 被 静默 吞掉 —— 客户端 超时 走人 之后, 生成 还 在 MLX 线程 上
+    继续 跑 (没人 收), 把 线程 堵住, 下一个 请求 干等 (Pangu 那边 就 报
+    STREAM_IDLE_TIMEOUT_90s)。现在 写失败 直接 返回 False, 由 生成循环 收手.
+    """
     try:
-        h.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode())
-        h.wfile.flush()
+        with _SSE_LOCK:
+            h.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode())
+            h.wfile.flush()
+        return True
     except Exception:
-        pass
+        return False
 
 
 def sse_event(h, name, obj):
@@ -555,6 +567,12 @@ def model_entries(srv):
             "capabilities": caps,
             "input_modalities": ["text", "image"] if "vision" in caps else ["text"],
             "size": it.get("size", ""),
+            # 上下文 窗口 —— 放 在 **顶层**, 不 只 塞 meta 里:
+            #   客户端 (盘古 的「从上游获取模型列表」/ llama.cpp / vLLM) 认 的 是
+            #   context_length / max_context_length 这 几个 顶层 字段 —— 没有 它们
+            #   就 探 不出 窗口, 条目 只能 显示 「未探测」.
+            "context_length": int(it.get("ctx") or 0),
+            "max_context_length": int(it.get("ctx") or 0),
             "bytes_on_disk": it.get("bytes", 0),
             "bytes_resident": 0,
             "deletable": deletable,
@@ -567,6 +585,11 @@ def model_entries(srv):
             "engine": it.get("engine", "our-server"),
             "architecture": it.get("arch") or it.get("cap"),
             "error": it.get("error", ""),
+            # 目录 扫描 认出来 的 模型 (权重 丢 进来 就 被 认领, 没 手写 catalog)
+            "scanned": bool(it.get("scanned")),
+            # mlx_lm 有没有 这个 架构 的 实现 —— 没有 = 权重 在 盘 里 但 MLX 跑不了
+            "loadable": it.get("loadable", True),
+            "note": it.get("note", ""),
             # 出片 的 默认 参数 (步数/帧数/画布) —— catalog 里 写 的 是 真 值,
             # 前端 照 这 个 填 表, 界面 跟 引擎 永远 一致 (别 再 前端 写死 一 份).
             "steps": it.get("steps") or 0,
@@ -601,6 +624,13 @@ def model_entries(srv):
             # (Krea 4~32 步, Z-Image-Turbo 只 到 9 步, MOSS 要 50 步 + CFG).
             # 界面 的 质量 四 档 永远 可点, 各 档 落到 各 模型 自己 的 步数 上.
             "quality_steps": [int(x) for x in (it.get("quality_steps") or [])][:4],
+            # 出片 的 默认 参数 (步数/帧数/画布) —— **跟着 模型 走** (catalog 是 真值):
+            # H3 是 按 1344x768 训练 的, 界面 之前 默认 832x480 离 训练分布 太远,
+            # 出来 的 画面 偏 糙/带 噪点 —— 那是 画布 问题, 不是 量化 问题.
+            "steps": int(it.get("steps") or 0),
+            "frames": int(it.get("frames") or 0),
+            "width": int(it.get("width") or 0),
+            "height": int(it.get("height") or 0),
             # 一 句 适合 什么 场景 —— 界面 上 给 用户 参考, 不 替 用户 做 决定.
             "fit_note": it.get("fit_note") or "",
             # 魔搭 repo —— 下载 优先 走 魔搭 (国内 最快); pull 是 HF, 兜底.
@@ -791,30 +821,129 @@ def split_thinking_raw(text):
     return "", text
 
 
-def extract_tool_call(text, tools):
-    """尽力 的 工具调用 识别: 模型 回 的 JSON 里 带 tool/arguments 就 认."""
-    if not tools:
-        return None
-    m = re.search(r"\{.*\}", text or "", re.S)
-    if not m:
-        return None
-    try:
-        obj = json.loads(m.group(0))
-    except Exception:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    name = obj.get("tool") or obj.get("name") or obj.get("function")
-    if not name:
-        return None
-    args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
+# 工具调用 的 三 种 形态:
+#   ① Qwen 系 模板 要求的 **XML 方言** (模板 原话: "use exactly this format"):
+#        <tool_call>
+#        <function={function-name}>
+#        <parameter={parameter-name}>
+#        {parameter-value}
+#        </parameter>
+#        </function>
+#        </tool_call>
+#   ② <tool_call>{json}</tool_call>
+#   ③ 散文 兜底: {"tool": "<名>", "arguments": {...}}
+_TOOLCALL_BLOCK_RE = re.compile(r"<\s*tool_call\s*>(.*?)<\s*/\s*tool_call\s*>", re.S)
+_TOOLCALL_JSON_RE = re.compile(r"^\s*(\{.*\})\s*$", re.S)
+_TOOLCALL_FUNC_RE = re.compile(r"<\s*function\s*=\s*([^>]+?)\s*>(.*?)<\s*/\s*function\s*>", re.S)
+_TOOLCALL_PARAM_RE = re.compile(r"<\s*parameter\s*=\s*([^>]+?)\s*>(.*?)<\s*/\s*parameter\s*>", re.S)
+
+
+def _mk_tool_call(name, args):
     if isinstance(args, str):
         try:
             args = json.loads(args)
         except Exception:
             pass
+    if not isinstance(args, (dict, list)):
+        args = {}
     return {"id": "call_" + uuid.uuid4().hex[:12], "type": "function",
             "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+def extract_tool_calls(text, tools):
+    """把 模型 输出 里的 工具调用 抠出来 ⇒ OpenAI 形状 的 tool_calls 列表.
+
+    认 两种 格式:
+      ① Qwen 系 模板 的 <tool_call>{...}</tool_call>  (工具 交给 模板 时 模型 就 吐 这个)
+      ② 散文 兜底 的 {"tool": "<名>", "arguments": {...}}
+    返回 (干净正文, tool_calls 列表).
+    """
+    if not tools:
+        return (text or ""), []
+    calls = []
+    clean = text or ""
+
+    def _sub(m):
+        try:
+            obj = json.loads(m.group(1))
+        except Exception:
+            return m.group(0)
+        if not isinstance(obj, dict):
+            return m.group(0)
+        fn = obj.get("function") if isinstance(obj.get("function"), dict) else {}
+        name = obj.get("name") or fn.get("name")
+        if not name:
+            return m.group(0)
+        args = obj.get("arguments")
+        if args is None:
+            args = fn.get("arguments")
+        if args is None:
+            args = obj.get("parameters") or {}
+        calls.append(_mk_tool_call(str(name), args))
+        return ""
+
+    def _sub_block(m):
+        blk = m.group(1)
+        # ① XML 方言
+        fm = _TOOLCALL_FUNC_RE.search(blk)
+        if fm:
+            name = fm.group(1).strip()
+            args = {}
+            for pm in _TOOLCALL_PARAM_RE.finditer(fm.group(2)):
+                k = pm.group(1).strip()
+                v = pm.group(2).strip()
+                try:
+                    v = json.loads(v)
+                except Exception:
+                    pass
+                args[k] = v
+            calls.append(_mk_tool_call(name, args))
+            return ""
+        # ② JSON 方言
+        jm = _TOOLCALL_JSON_RE.match(blk)
+        if jm:
+            try:
+                obj = json.loads(jm.group(1))
+            except Exception:
+                return m.group(0)
+            if isinstance(obj, dict):
+                fn = obj.get("function") if isinstance(obj.get("function"), dict) else {}
+                nm = obj.get("name") or fn.get("name")
+                if nm:
+                    a = obj.get("arguments")
+                    if a is None:
+                        a = fn.get("arguments")
+                    if a is None:
+                        a = obj.get("parameters") or {}
+                    calls.append(_mk_tool_call(str(nm), a))
+                    return ""
+        return m.group(0)
+
+    try:
+        clean = _TOOLCALL_BLOCK_RE.sub(_sub_block, clean)
+    except Exception:
+        pass
+    if not calls:
+        # 散文 兜底格式 (只 认 一个 —— 老 行为)
+        m = re.search(r"\{.*\}", clean, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+            except Exception:
+                obj = None
+            if isinstance(obj, dict):
+                name = obj.get("tool") or obj.get("name") or obj.get("function")
+                if name:
+                    args = obj.get("arguments") or obj.get("args") or obj.get("parameters") or {}
+                    calls.append(_mk_tool_call(str(name), args))
+                    clean = clean.replace(m.group(0), "").strip()
+    return clean, calls
+
+
+def extract_tool_call(text, tools):
+    """尽力 的 工具调用 识别 (单 个, 老 接口 兼容)."""
+    _c, calls = extract_tool_calls(text, tools)
+    return calls[0] if calls else None
 
 
 # ============================================================ 对话 (OpenAI 形状)
@@ -841,14 +970,17 @@ def _record_gen_timing(srv, t0, first_at, ntok, plen):
 def build_chat_prompt(eng, msgs, tools=None, rf=None, thinking=True):
     """组 chat prompt: 优先 用 模型 自带 的 chat template, 再 叠 工具/JSON/思考 指令."""
     prompt = ""
+    _tools_in_tpl = False
     if eng is not None and hasattr(eng, "chat_prompt"):
         try:
-            prompt = eng.chat_prompt(msgs, enable_thinking=thinking)
+            prompt = eng.chat_prompt(msgs, tools=tools, enable_thinking=thinking)
+            # 模板 自己 把 工具 渲染 进去了 (Qwen 系 是 <tools>…</tools>) ⇒ 不用 再 拼 散文
+            _tools_in_tpl = bool(tools) and ("<tools>" in prompt)
         except Exception:
             prompt = ""
     if not prompt:
         prompt = messages_to_prompt(msgs)
-    if tools:
+    if tools and not _tools_in_tpl:
         norm = []
         for t in tools:
             if isinstance(t, dict) and t.get("function"):
@@ -917,11 +1049,19 @@ def chat_completions(srv, h, b):
     thinking = not (b.get("reasoning_effort") == "none" or b.get("enable_thinking") is False)
     tb = think_budget_for(srv, model, b, thinking)
     try:
-        srv.load("llm")
+        # 请求 了 哪个 模型 就 装 哪个 —— 之前 这里 只 校验 不 换,
+        # 于是 "model": "qwen3-8b" 会 拿 已装 的 4B 去 生成 (还 回 一个 model:8b 的 假 回执).
+        # 换模型 由 server.load("llm", mid=...) 处理 (先 卸 旧的 再 装 新的).
+        # ⚠ 加载 + 取 引擎 一步 完成 —— 拆成 两步 会 给 并发 请求 留 窗口:
+        #   换模型 时 旧 引擎 先 被 摘出 字典、新 的 装好 才放回去, 中间 撞上 的
+        #   并发 请求 会 拿到 None ("NoneType has no attribute 'stream'").
+        eng = srv.load_llm(model)
     except Exception as e:
         err(h, 503, "llm engine load failed: %s" % e, typ="server_error")
         return
-    eng = srv.engines.get("llm")
+    if eng is None:
+        err(h, 503, "llm engine unavailable", typ="server_error")
+        return
     prompt = build_chat_prompt(eng, msgs, tools=tools, rf=rf, thinking=thinking)
     created = int(time.time())
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -933,37 +1073,92 @@ def chat_completions(srv, h, b):
         ntok = 0
         sent_c = 0
         sent_r = 0
-        try:
+        tool_mode = False
+        def _gen():
+            # ⚠ 生成 必须 跑 在 **MLX 线程** 上 (同 加载 线程):
+            #   MLX 的 scheduler 是 线程本地 的 —— 跨 线程 用 权重/缓存 会 抛
+            #   "There is no Stream(gpu, N) in current thread".
+            #   以前 这条 流式路径 直接 在 HTTP 线程 上 生成 (能跑 通 是 因为 用 了
+            #   ThreadLocalStream, 但 **前缀缓存 跨 轮 复用 就 炸** —— 缓存 里 的 KV
+            #   绑 在 上一个 请求 线程 的 stream 上.
+            #   现在: HTTP 线程 只 等, 生成 全 在 MLX 线程; SSE 也 由 MLX 线程 直接 写.
+            nonlocal first_at, ntok, full, sent_c, sent_r, tool_mode
             for piece in eng.stream(prompt, max_tokens=max_tokens, think_budget=tb,
                                     temp=temp, top_p=top_p, top_k=top_k):
                 if not first_at:
                     first_at = time.time()
                 ntok += 1
                 full += piece
+                # 模型 开始 吐 <tool_call>…</tool_call> 了 ⇒ 后面 那段 是 工具调用,
+                # **不能** 当 正文 发出去 (客户端 会 把 原始 XML 当 回答 收下).
+                if not tool_mode and "<tool_call" in full:
+                    tool_mode = True
                 # 原版 契约: 思考 走 delta.reasoning_content, 正文 走 delta.content
                 # 用 不 strip 的 拆分, 偏移 才 算得 准 (前导 换行 不能 被 吃掉)
                 rsn, ctt = split_thinking_raw(full)
                 if len(rsn) > sent_r:
-                    sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
-                            "model": model,
-                            "choices": [{"index": 0,
-                                         "delta": {"reasoning_content": rsn[sent_r:]},
-                                         "finish_reason": None}]})
+                    if not sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
+                                   "model": model,
+                                   "choices": [{"index": 0,
+                                                "delta": {"reasoning_content": rsn[sent_r:]},
+                                                "finish_reason": None}]}):
+                        return          # 客户端 已 断开 ⇒ 别 再 白 生成
                     sent_r = len(rsn)
-                if len(ctt) > sent_c:
-                    sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {"content": ctt[sent_c:]},
-                                         "finish_reason": None}]})
+                if len(ctt) > sent_c and not tool_mode:
+                    if not sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
+                                   "model": model,
+                                   "choices": [{"index": 0, "delta": {"content": ctt[sent_c:]},
+                                                "finish_reason": None}]}):
+                        return
                     sent_c = len(ctt)
+        # 心跳: 生成 期间 (排队 / prefill / 长思考空档) 可能 几十 秒 不 出 字,
+        # 客户端 (盘古) 的 **空闲 90s** 会 判成 死连接. 发 SSE 注释行 (": ping")
+        # 保活 —— 注释 行 客户端 解析器 会 忽略, 但 连接 是 活的.
+        _ping_stop = threading.Event()
+
+        def _pinger():
+            while not _ping_stop.wait(12):
+                try:
+                    with _SSE_LOCK:
+                        h.wfile.write(b": ping\n\n")
+                        h.wfile.flush()
+                except Exception:
+                    return
+
+        _ping_th = threading.Thread(target=_pinger, daemon=True)
+        _ping_th.start()
+        try:
+            srv.mlx.call(_gen)
         except Exception as e:
             sse(h, {"error": {"message": str(e), "type": "server_error"}})
             sse_done(h)
+            _ping_stop.set()
             return
-        fin = "length" if (getattr(eng, "last_info", {}) or {}).get("truncated") else "stop"
-        sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
-                "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": fin}]})
+        _ping_stop.set()
+        fin = ""
+        # 兜底 (同 非流式): 正文 空 + 有 思考 ⇒ 把 思考 补成 正文 交给 客户端,
+        # 免得 客户端 只 丢弃 reasoning_content 就 收到 一个 空 回答.
+        if not ctt.strip() and rsn.strip():
+            sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"content": rsn},
+                                 "finish_reason": None}]})
+        if tools:
+            _clean, _tcs = extract_tool_calls(full, tools)
+            if _tcs:
+                # 工具调用 用 OpenAI 的 tool_calls 形状 交给 客户端
+                sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
+                        "model": model,
+                        "choices": [{"index": 0,
+                                     "delta": {"tool_calls": [
+                                         dict(t, index=i) for i, t in enumerate(_tcs)]},
+                                     "finish_reason": "tool_calls"}]})
+                fin = "tool_calls"
+        if not fin:
+            fin = "length" if (getattr(eng, "last_info", {}) or {}).get("truncated") else "stop"
+            sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": fin}]})
         if (b.get("stream_options") or {}).get("include_usage"):
             sse(h, {"id": cid, "object": "chat.completion.chunk", "created": created,
                     "model": model, "choices": [],
@@ -976,7 +1171,7 @@ def chat_completions(srv, h, b):
         return
     t0 = time.time()
     try:
-        raw = eng.generate(prompt, max_tokens=max_tokens, think_budget=tb,
+        raw = srv.mlx.call(eng.generate,prompt, max_tokens=max_tokens, think_budget=tb,
                            temp=temp, top_p=top_p, top_k=top_k)
     except Exception as e:
         err(h, 503, "llm inference failed: %s" % e, typ="server_error")
@@ -985,16 +1180,22 @@ def chat_completions(srv, h, b):
     _record_gen_timing(srv, t0, 0, 0, len(prompt))
     reasoning, content = split_thinking(raw)
     truncated = bool((getattr(eng, "last_info", {}) or {}).get("truncated"))
+    # 兜底: 推理 模型 常常 整段 都在 <think> 里 (尤其 长 prompt 下 还会 想 飞)，
+    # 正文 空 ⇒ 客户端 (盘古 会 丢弃 reasoning_content) 收到 的 是 **0 字** ⇒
+    # 触发 "静默空回答" 熔断 ⇒ 重试 ⇒ 看起来 像 模型 在 乱问.
+    # 这里: 正文 空 且 没 工具调用 时, 把 思考 内容 当 正文 兜底 出去.
+    if not content and reasoning and not tools:
+        content = reasoning
     msg = {"role": "assistant", "content": content}
     if reasoning:
         msg["reasoning_content"] = reasoning
-    tc = extract_tool_call(content, tools)
-    if tc:
-        msg["content"] = content.replace(tc["function"]["arguments"], "").strip() or None
-        msg["tool_calls"] = [tc]
+    _clean, _tcs = extract_tool_calls(content, tools)
+    if _tcs:
+        msg["content"] = _clean.strip() or None
+        msg["tool_calls"] = _tcs
     h._j({"id": cid, "object": "chat.completion", "created": created, "model": model,
           "choices": [{"index": 0, "message": msg,
-                       "finish_reason": ("tool_calls" if tc else
+                       "finish_reason": ("tool_calls" if _tcs else
                                          ("length" if truncated else "stop"))}],
           "usage": {"prompt_tokens": len(prompt) // 4,
                     "completion_tokens": len(content) // 4,
@@ -1013,12 +1214,11 @@ def completions(srv, h, b):
     model, _me = resolve_model(srv, h, b.get("model") or "", "chat")
     if model is None:
         return
-    srv.load("llm")
-    eng = srv.engines.get("llm")
+    eng = srv.load_llm()
     created = int(time.time())
     choices = []
     for i in range(n):
-        txt = eng.generate("\n".join(str(x) for x in prompts), max_tokens=max_tokens)
+        txt = srv.mlx.call(eng.generate,"\n".join(str(x) for x in prompts), max_tokens=max_tokens)
         choices.append({"index": i, "text": txt, "finish_reason": "stop", "logprobs": None})
     srv.touch("llm")
     h._j({"id": "cmpl-" + uuid.uuid4().hex[:24], "object": "text_completion",
@@ -1073,8 +1273,7 @@ def tokenize(srv, h, b):
     if not txt:
         err(h, 400, "missing 'text'", param="text")
         return
-    srv.load("llm")
-    eng = srv.engines.get("llm")
+    eng = srv.load_llm()
     ids = eng.tokenize(txt) if hasattr(eng, "tokenize") else []
     h._j({"tokens": ids, "count": len(ids)})
 
@@ -1084,8 +1283,7 @@ def detokenize(srv, h, b):
     if not isinstance(ids, list):
         err(h, 400, "'tokens' must be an array of token ids", param="tokens")
         return
-    srv.load("llm")
-    eng = srv.engines.get("llm")
+    eng = srv.load_llm()
     txt = eng.detokenize(ids) if hasattr(eng, "detokenize") else ""
     h._j({"text": txt})
 
@@ -1108,11 +1306,10 @@ def anthropic_messages(srv, h, b):
     norm.extend(msgs)
     tools = b.get("tools") or []
     try:
-        srv.load("llm")
+        eng = srv.load_llm()
     except Exception as e:
         err(h, 503, "llm engine load failed: %s" % e, typ="server_error")
         return
-    eng = srv.engines.get("llm")
     tb = think_budget_for(srv, model, b)
     # 思考 关闭 时 (reasoning_effort=none / enable_thinking=false), 模板 也 要 关
     prompt = build_chat_prompt(eng, norm, tools=tools, thinking=(tb > 0))
@@ -1165,7 +1362,7 @@ def anthropic_messages(srv, h, b):
         srv.touch("llm")
         return
     try:
-        raw = eng.generate(prompt, max_tokens=max_tokens, think_budget=tb)
+        raw = srv.mlx.call(eng.generate,prompt, max_tokens=max_tokens, think_budget=tb)
     except Exception as e:
         err(h, 503, "llm inference failed: %s" % e, typ="server_error")
         return
@@ -1200,7 +1397,7 @@ def responses(srv, h, b):
     rid = "resp_" + uuid.uuid4().hex[:24]
     prompt = build_chat_prompt(eng, msgs, thinking=(tb > 0))
     try:
-        raw = eng.generate(prompt, max_tokens=max_tokens, think_budget=tb)
+        raw = srv.mlx.call(eng.generate,prompt, max_tokens=max_tokens, think_budget=tb)
     except Exception as e:
         err(h, 503, "llm inference failed: %s" % e, typ="server_error")
         return
@@ -1259,10 +1456,9 @@ def responses_prepare(srv, b):
     max_tokens = int(b.get("max_output_tokens") or DEFAULT_MAX_TOKENS)
     tb = think_budget_for(srv, model, b)
     try:
-        srv.load("llm")
+        eng = srv.load_llm()
     except Exception as ex:
         return {"ok": False, "code": 503, "error": "llm engine load failed: %s" % ex}
-    eng = srv.engines.get("llm")
     if eng is None:
         return {"ok": False, "code": 503, "error": "llm engine not available"}
     return {"ok": True, "msgs": msgs, "model": model, "max_tokens": max_tokens,
@@ -1327,8 +1523,7 @@ def responses_compact(srv, h, b):
     summary = ""
     engine_used = "truncate"
     try:
-        srv.load("llm")
-        eng = srv.engines.get("llm")
+        eng = srv.load_llm()
         if eng is not None:
             # 走 chat 模板 + 关 思考 + 贪心 解码:
             #   裸 prompt + 默认 采样 (temp 0.6) 会 让 小模型 自由发挥, 摘要 里 冒出
@@ -1345,7 +1540,7 @@ def responses_compact(srv, h, b):
                 {"role": "user", "content": text[:8000]},
             ]
             prompt = build_chat_prompt(eng, msgs, thinking=False)
-            out = eng.generate(prompt, max_tokens=512, think_budget=0, temp=0.0)
+            out = srv.mlx.call(eng.generate,prompt, max_tokens=512, think_budget=0, temp=0.0)
             _th, out = split_thinking(out or "")
             summary = (out or "").strip()
             # 模型 有 时 会 给 摘要 加 上 "摘要:" / "好的," 之类 的 壳 —— 去掉
@@ -1390,8 +1585,7 @@ def ollama_chat(srv, h, b):
     model, _me = resolve_model(srv, h, b.get("model") or "", "chat")
     if model is None:
         return
-    srv.load("llm")
-    eng = srv.engines.get("llm")
+    eng = srv.load_llm()
     tb = think_budget_for(srv, model, b)
     prompt = build_chat_prompt(eng, msgs, thinking=(tb > 0))
     created = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime())
@@ -1418,7 +1612,7 @@ def ollama_chat(srv, h, b):
                                    "eval_count": len(out) // 4}) + "\n").encode())
         srv.touch("llm")
         return
-    txt = eng.generate(prompt, max_tokens=DEFAULT_MAX_TOKENS, think_budget=tb)
+    txt = srv.mlx.call(eng.generate,prompt, max_tokens=DEFAULT_MAX_TOKENS, think_budget=tb)
     srv.touch("llm")
     _r, txt = split_thinking(txt)
     h._j({"model": model, "created_at": created,
@@ -1430,8 +1624,7 @@ def ollama_generate(srv, h, b):
     model, _me = resolve_model(srv, h, b.get("model") or "", "chat")
     if model is None:
         return
-    srv.load("llm")
-    eng = srv.engines.get("llm")
+    eng = srv.load_llm()
     tb = think_budget_for(srv, model, b)
     created = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime())
     if b.get("stream", True):
@@ -1452,7 +1645,7 @@ def ollama_generate(srv, h, b):
                                    "done": True, "eval_count": len(out) // 4}) + "\n").encode())
         srv.touch("llm")
         return
-    txt = eng.generate(prompt, max_tokens=DEFAULT_MAX_TOKENS, think_budget=tb)
+    txt = srv.mlx.call(eng.generate,prompt, max_tokens=DEFAULT_MAX_TOKENS, think_budget=tb)
     srv.touch("llm")
     _r, txt = split_thinking(txt)
     h._j({"model": model, "created_at": created, "response": txt, "done": True})
@@ -1650,7 +1843,8 @@ def _size_wh(size, lo=256, hi=4096, align=16, model_hi=None):
         raise ParamError("'size' must look like WIDTHxHEIGHT", "size")
     w, hh = int(m.group(1)), int(m.group(2))
     if model_hi:
-        hi = min(int(hi), int(model_hi))
+        # 模型 自己 的 上限 优先 —— H3-Image 原生 到 6272 一边 (16MP), 超过 全局 天花板 4096.
+        hi = int(model_hi) if int(model_hi) > int(hi) else min(int(hi), int(model_hi))
     if not (lo <= w <= hi) or not (lo <= hh <= hi):
         raise ParamError("'size' sides must be between %d and %d px (这个 模型 最多 %d px 一边)"
                          % (lo, hi, hi), "size")
@@ -1666,6 +1860,30 @@ def _model_max_size(srv, mid, default=2048):
             if m.get("id") == mid:
                 v = int(m.get("max_size") or 0)
                 return v if v > 0 else default
+    except Exception:
+        pass
+    return default
+
+
+def _model_field(srv, mid, key, default=0):
+    """从 catalog 拿 模型 的 某个 数值 字段 (align / max_area …)."""
+    try:
+        for m in srv.models_resp().get("models", []):
+            if m.get("id") == mid:
+                v = m.get(key)
+                return int(v) if v else default
+    except Exception:
+        pass
+    return default
+
+
+def _model_str_field(srv, mid, key, default=""):
+    """从 catalog 拿 模型 的 某个 字符串 字段 (default_size …)."""
+    try:
+        for m in srv.models_resp().get("models", []):
+            if m.get("id") == mid:
+                v = m.get(key)
+                return str(v) if v else default
     except Exception:
         pass
     return default
@@ -1907,8 +2125,15 @@ def images_generations(srv, h, b):
         return
     # ---- 契约 参数 (照 抄 闭源 客户端 的 构造 代码) ----
     try:
-        size = str_param(b, "size", "1024x1024")
-        w, hh = _size_wh(size, model_hi=_model_max_size(srv, model))
+        size = str_param(b, "size", _model_str_field(srv, model, "default_size", "1024x1024"))
+        w, hh = _size_wh(size, model_hi=_model_max_size(srv, model),
+                         align=_model_field(srv, model, "align", 16))
+        # 面积 上限 (H3-Image 原生 4MP-20MP; 超了 模型 出 不 好 的 图)
+        _max_area = _model_field(srv, model, "max_area", 0)
+        if _max_area and w * hh > _max_area:
+            err(h, 400, "'size' area %d px is over this model's limit (%d px)"
+                % (w * hh, _max_area), param="size")
+            return
         # 步数 缺省 值 跟 模型 走 —— MOSS 要 50 步 + CFG 才 正常,
         # Z-Image turbo 只 要 9 步, Krea 4 步 就 够. 统一 写死 4 步 会 让
         # MOSS 出图 明显 掉 质量.
@@ -1990,7 +2215,7 @@ def images_generations(srv, h, b):
                     # 变体: SDEdit + Reinhard Lab 色彩 迁移 (保 色调, 换 细节)
                     color_src = src_pil
                     cw = max(0.0, min(1.0, 1.0 - float(strength)))
-                out = eng.generate_advanced(
+                out = srv.mlx.call(eng.generate_advanced,
                     prompt, out=out, width=w, height=hh, steps=steps, seed=seed + i,
                     negative_prompt=negative_prompt, guidance=gscale,
                     source=src_pil, references=ref_pils,
@@ -2009,7 +2234,7 @@ def images_generations(srv, h, b):
                 if ref_pils:
                     out = _palette_tint(refs, out)
             else:
-                eng.generate(prompt, out=out, width=w, height=hh, steps=steps, seed=seed + i)
+                srv.mlx.call(eng.generate,prompt,out=out,width=w,height=hh,steps=steps,seed=seed+i)
             srv.touch("image")
             srv.record_library("image", out, model, prompt)
             with srv.metrics_lock:
@@ -2131,7 +2356,7 @@ def images_edits(srv, h, b):
         if img_eng is not None and hasattr(img_eng, "generate_advanced"):
             # 真 的 扩散 编辑: VAE 编码 原图 -> 按 strength 加噪 -> 从 对应 时间步 继续 去噪
             out = outputs.path_for("image","mx_edit","png")
-            img_eng.generate_advanced(
+            srv.mlx.call(img_eng.generate_advanced,
                 prompt, out=out, width=w2, height=h2,
                 steps=num_param(b, "steps", 8, 1, 50, integer=True),
                 seed=num_param(b, "seed", 0, 0, 2 ** 53 - 1, integer=True),
@@ -2409,7 +2634,7 @@ def audio_music(srv, h, b):
                 if bpm: mp["bpm"] = int(bpm)
                 if keyscale: mp["keyscale"] = keyscale
                 if timesig: mp["timesignature"] = timesig
-                mr = MW.generate(mp)
+                mr = srv.mlx.call(MW.generate,mp)
                 if mr.get("ok") and mr.get("path"):
                     srv.touch("music")
                     with srv.metrics_lock:
@@ -2601,14 +2826,24 @@ def video_generations(srv, h, b):
     fast = bool(b.get("fast"))
     decoder = b.get("decoder")
     # —— 诚实: LTX-2.5 专属 字段 在 MiniMax-H3 上 没有 意义, 明确 报 400 (闭源 也 是 这样) ——
+    # ⚠ 2026-12-07: **默认值** 例外 —— 直接 忽略, 不 报 400.
+    #   原因: 旧版 界面 会 把 控件 的 **默认值** 也 无脑 发过来
+    #   (cfg_scale=1 / stg_scale=0 / pipeline=one_stage —— 对 LTX 也 是 等于 没 设).
+    #   界面 一 改版 就 整个 出不了 片, 而 用户 其实 什么 都 没 设.
+    #   真 设 了 有意义的 值 (cfg=4 / stg=1 / pipeline=two_stage) 照样 报 400.
+    _LTX_NOOP = {"cfg_scale": 1.0, "stg_scale": 0.0, "cfg_audio_scale": 7.0,
+                 "pipeline": "one_stage", "decoder": False}
     for _name, _val in (("cfg_scale", cfg_scale), ("stg_scale", stg_scale),
                         ("cfg_audio_scale", cfg_audio_scale),
                         ("stage2_steps", stage2_steps),
                         ("pipeline", pipeline_mode), ("decoder", decoder)):
-        if _val is not None:
-            err(h, 400, "'%s' is not supported by this model (MiniMax-H3 is CFG-distilled and "
-                        "single-stage — it is an LTX-2.5 field)" % _name, param=_name)
-            return
+        if _val is None:
+            continue
+        if _name in _LTX_NOOP and _val == _LTX_NOOP[_name]:
+            continue                      # 默认值 = 没 设 → 当作 没 发
+        err(h, 400, "'%s' is not supported by this model (MiniMax-H3 is CFG-distilled and "
+                    "single-stage — it is an LTX-2.5 field)" % _name, param=_name)
+        return
     if turbo:
         # turbo = 挂 4-step 蒸馏 LoRA; 没有 那 个 文件 就 明确 报错 (闭源 同 款)
         _mdir = ""
@@ -2618,7 +2853,11 @@ def video_generations(srv, h, b):
         except Exception:
             pass
         if not _mdir:
-            _mdir = os.path.expanduser("~/.ours/quant/h3-mlx-4bit")
+            try:
+                import mlx_paths as _mp
+                _mdir = _mp.quant_dir("h3-mlx-4bit")
+            except Exception:
+                _mdir = os.path.expanduser("~/.ours/quant/h3-mlx-4bit")
         if not os.path.exists(os.path.join(_mdir, "turbo_lora.safetensors")):
             err(h, 400, "'turbo' needs turbo_lora.safetensors in the model folder — download "
                         "minimax_h3_turbo_4step_ema_ckpt850.safetensors from "
@@ -2633,15 +2872,7 @@ def video_generations(srv, h, b):
         # fast = 快速 档: 步数 减半 (自研 内核 的 语义, 真的 会 少 跑 几步)
         steps = max(4, steps // 2)
     if num_frames:
-        # 帧数 → 秒 (H3 的 FPS = 24, 见 port_minimax_h3_mlx/packing.py).
-        #
-        # ⚠ 2026-12-06: 下限 原来 是 **1.0 秒** —— 客户端 只要 18 帧, 也 被 顶成
-        #   24 帧, 再 被 VAE 的 17n+5 网格 向上 吸附成 **39 帧** (13439 行).
-        #   39 帧 的 激活 峰值 ~60G, 加 权重 23G → 超过 GPU 建议 工作集 (77.8G)
-        #   → macOS 压缩显存 → 每步 从 27 秒 爬到 45~200 秒, 而且 **逐段恶化**.
-        #   按 请求 的 帧数 给 秒: 18 帧 → 22 帧 (6550 行) —— 小窗口 才 是 快 的.
-        #   (旧 公式 还 用 了 25 当 FPS, 跟 实际 的 24 差 4%, 顺手 修掉.)
-        sec = max(0.2, min(15.0, num_frames / 24.0))
+        sec = max(1.0, min(15.0, num_frames / 25.0))
     fr = srv.free_gib()
     if fr is not None and fr < srv.MIN_FREE_GIB:
         err(h, 503, "not enough free memory: %.0f GiB < %d GiB (unload a media model first)"
@@ -2651,19 +2882,6 @@ def video_generations(srv, h, b):
     def work():
         q = {"prompt": [prompt], "sec": [str(sec)], "steps": [str(steps)],
              "seed": [str(seed)]}
-        # 段 间 卸载: 单 请求 覆盖 (默认 跟 MLX_UNLOAD_AFTER_VIDEO 一样).
-        #   客户端 在 一 段 (镜头) 出完 时 传 unload_segment=1 → 服务端 卸 掉 这段 的
-        #   加载 → 下一段 从 干净 状态 开始 (用户 的 要求: "出第三段的时候,
-        #   第一段的加载就应该卸载").
-        _us = b.get("unload_segment")
-        if _us is not None:
-            q["unload_segment"] = ["1" if bool(_us) else "0"]
-        # clear_cache: 出完 这条 要 不 要 把 MLX 缓存 还给 驱动 (默认 跟 环境变量).
-        #   1 = 还 (下一个 请求 的 头 一步 要 从 驱动 重新 映射 → 慢);
-        #   0 = 留着 (下一条 装回 来 是 缓存 命中 → 快). 峰值 一样 (缓存 会 复用).
-        _cc = b.get("clear_cache")
-        if _cc is not None:
-            q["clear_cache"] = ["1" if bool(_cc) else "0"]
         if chain_windows and chain_windows > 1:
             q["chain_windows"] = [str(chain_windows)]
         if chain_prompts:
@@ -2676,6 +2894,9 @@ def video_generations(srv, h, b):
             q["first_frame_image"] = [first_b64]
         if last_b64:
             q["last_frame_image"] = [last_b64]
+        # ⚠ 模型 id 必须 传 给 引擎 —— 之前 只 在 这里 resolve 了, 没 塞进 q,
+        #   结果 _do_video 拿 不到 → 永远 用 默认 的 h3-4bit, 请求 的 档位 是 白 传 的.
+        q["model"] = [str(model)]
         r = srv._do_video(q)
         srv.touch("video")
         try:
@@ -2789,8 +3010,7 @@ def decisions(srv, h, b):
         return
     state = b.get("state") or b.get("context") or ""
     try:
-        srv.load("llm")
-        eng = srv.engines.get("llm")
+        eng = srv.load_llm()
         if eng is None:
             raise RuntimeError("llm engine not available")
         dec = cap_engine(srv, "decisions").decide(eng, questions, state=state)

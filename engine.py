@@ -2,12 +2,17 @@
 会 话 内 DiT(4bit 25G) 常 驻; 出 片 时 调 port 的 pipeline (临 时 载 TE/VAE), 出 完 卸.
 峰 值 只 在 出 片 那 几 分 钟, 不 是 长 时 驻 留 87G."""
 import os, sys, time, gc
+try:
+    import mlx_paths
+except Exception:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import mlx_paths
 # 内 核 一 份, 机 器 无 关 — 默 认 走 我 们 共 用 的 ~\.ours 布 局 (两台机 都 有 这 条 路).
 # 本 机 开 发 覆 盖: H3M_PORT_DIR / H3M_MLX_ROOT / H3M_QUANT_DIR (指 到 本 机 权 重 路 径).
 PORT = os.environ.get("H3M_PORT_DIR", os.path.expanduser("~/.ours/rea-ours/_vendor/minimax-h3_mlx_src"))
 if PORT not in sys.path: sys.path.insert(0, PORT)
-MLX_ROOT = os.environ.get("H3M_MLX_ROOT", os.path.expanduser("~/.ours/models/MiniMax/MiniMax-H3/FL2VA"))
-QUANT_DIR = os.environ.get("H3M_QUANT_DIR", os.path.expanduser("~/.ours/quant/h3-mlx-4bit"))
+MLX_ROOT = os.environ.get("H3M_MLX_ROOT", mlx_paths.model_dir("MiniMax", "MiniMax-H3", "FL2VA"))
+QUANT_DIR = os.environ.get("H3M_QUANT_DIR", mlx_paths.quant_dir("h3-mlx-4bit"))
 # 文字塔 的 量化 权重 目录 (空 = 用 原始 bf16 的 48.7G).
 # 出片 机 96G: DiT 24G + 文字塔 48.7G + VAE 9.7G = 82G 常驻, 激活 只 剩 十几 G →
 # 长 一点 的 片 子 一 顶 就 把 系统 推进 压缩器, 每 步 从 28 秒 变 120 秒.
@@ -176,6 +181,20 @@ def _encode_scatter(te, prompt, images):
 
 MODEL_ID = _model_id_from_quant(QUANT_DIR)
 
+# 模型 卡 id -> DiT 量化 目录. 出片 的 权重 宽度 是 可以 在 同一 进程 里 切 的
+# (换 目录, 不用 改 env / 重启):
+#   h3-4bit         → 我们 的 4bit (adaln 也 4bit, 18.8G, 常驻 11.5G)
+#   h3-4bit-adaln8  → 官方 配方 的 4bit (core 4bit + adaln 8bit, 25.3G, 常驻 同样 11.5G)
+#   h3-8bit         → 官方 配方 的 8bit (35.3G, 常驻 21.5G)
+H3_QUANT_VARIANTS = {
+    # 默认档 = 官方 配方 (core 4bit + adaln 8bit): 磁盘 25.3G, 常驻 同样 11.5G,
+    # 调制表 误差 0.0025 (作者 所有 发布 版 都 把 adaln 留 8bit).
+    "h3-4bit": "h3-mlx-4bit-adaln8",
+    # 我们 自己 把 adaln 也 压到 4bit 的 版: 最 省 磁盘 (18.8G), 调制表 误差 0.0077.
+    "h3-4bit-adaln4": "h3-mlx-4bit",
+    "h3-8bit": "h3-mlx-8bit",
+}
+
 def _free():
     """释放 Metal 池 + 冷页.
     实测: del 模型引用 + gc.collect() 后 MLX Metal 池 active 立刻 回 到 0
@@ -226,6 +245,13 @@ class Engine:
         from minimax_h3_mlx.config import PipelineConfig
         from pathlib import Path
         root=Path(MLX_ROOT); q=QUANT_DIR
+        # 按 模型 卡 id 选 DiT 权重 (宽度 档); 目录 不在 就 退回 env 里 的 那份
+        _variant = H3_QUANT_VARIANTS.get(str(self.model_id or "").strip().lower())
+        if _variant:
+            _dir = mlx_paths.quant_dir(_variant)
+            if os.path.isdir(_dir):
+                q = _dir
+                print("[engine] %s → DiT 权重 %s" % (self.model_id, _dir), file=sys.stderr, flush=True)
         # DiT 走本地 quant (含 quant_config.json), TE/VAE 走 FL2VA 全精模型
         dit=load_dit(q, verbose=False)
         # 视觉塔 (Qwen3-VL 的 vision) —— 首尾帧 必需: 文字编码器 要 吃 图 才 能 编码 关键帧.
@@ -263,8 +289,18 @@ class Engine:
             paths=[q, root/"text_encoder", root/"video_vae", root/"audio_vae"]
             if TE_QUANT_DIR:
                 paths.append(TE_QUANT_DIR)
-            n=mlx_mem.drop_file_cache(paths)
-            print("[engine] 文件缓存 已 清 %d 个 权重文件" % n, file=sys.stderr, flush=True)
+            # ⚠ 2026-12-10: 加 开关. 默认 **关** —— 见 下面 的 说明.
+            #   pool 模式 (H3M_SEGMENT_POOL=pool) 下 权重 **常驻** Metal buffer,
+            #   文件页缓存 里 那份 是 纯 浪费, 丢 掉 本来 是 对 的.
+            #   但 实测: 丢 完 之后 那 一 段 的 步时会 明显 变慢 (8 步段 从 64 秒 变 190+ 秒),
+            #   因为 丢页缓存 触发 了 系统 的 内存回收压力 -> 压缩器 涨 -> GPU 每次 读 都 要 解压.
+            #   所以 现在 **默认 不 丢**, 让 页缓存 留着 (96G 机器, 权重 38G + 页缓存 ~38G 装得下).
+            #   要 丢 的话: H3M_DROP_FILE_CACHE=1
+            if os.environ.get("H3M_DROP_FILE_CACHE","0").strip()=="1":
+                n=mlx_mem.drop_file_cache(paths)
+                print("[engine] 文件缓存 已 清 %d 个 权重文件" % n, file=sys.stderr, flush=True)
+            else:
+                print("[engine] 文件缓存 保留 (H3M_DROP_FILE_CACHE=0)", file=sys.stderr, flush=True)
         except Exception as e:
             print("[engine] 清 文件缓存 失败: %s" % e, file=sys.stderr, flush=True)
         # 记 下 画布 参数 (行数 估算 用) —— VAE 会 被 临时 放掉, 不能 临时 去 问 它.
@@ -567,6 +603,8 @@ class Engine:
             for a in ("pipe","_dit","_te","_vv","_av"):
                 setattr(self,a,None)
             gc.collect(); _free()
+    def _has(self):
+        return any(getattr(self,a,None) is not None for a in ("pipe","_dit","_te","_vv","_av"))
     def unload_segment(self, hard=False):
         """卸 掉 **这一段** 的 加载 —— 下一段 从 干净 状态 开始.
 
@@ -606,7 +644,11 @@ class Engine:
         if hard:
             try:
                 import mlx_mem
-                mlx_mem.release_buffers("卸 一段 后")
+                # ⚠ force=True: **必须** 当场 把 缓存 buffer 还 给 驱动 —— 不还,
+                #   驱动 侧 的 分配 一路 涨 (249 实测 71.5G), GPU 就 被 钉 在 低功耗 态
+                #   (空闲 时 也 只有 3 TFLOPS; 停 掉 服务 立刻 回 83 TFLOPS).
+                #   段 结束 这时 GPU 已经 排空 → 不 会 卡 IOGPU finalize.
+                mlx_mem.release_buffers("卸 一段 后", force=True)
             except Exception:
                 pass
         try:
@@ -641,7 +683,7 @@ class Engine:
         #    的 buffer 抽走 → 驱动 死等).
         try:
             import mlx.core as mx
-            if hasattr(mx, "synchronize"):
+            if hasattr(mx,"synchronize"):
                 mx.synchronize()
         except Exception:
             pass
@@ -669,10 +711,9 @@ class Engine:
             return {"active": act, "cache": cac, "hard": bool(hard), "pool": True}
         except Exception:
             return {"active": 0.0, "cache": 0.0, "hard": bool(hard), "pool": True}
-    def _has(self):
-        return any(getattr(self,a,None) is not None for a in ("pipe","_dit","_te","_vv","_av"))
+
     def generate(self, prompt, seconds=5.0, steps=8, seed=0, height=None, width=None,
-                 images=None, keyframe_anchors=(), ref_images=None):
+                 images=None, keyframe_anchors=(), ref_images=None, num_frames=None):
         """出片.
 
         height/width     : 画布 覆盖 (H3 只 在 768 短边 发布, 别 的 尺寸 属于 离群)
@@ -681,6 +722,9 @@ class Engine:
         keyframe_anchors : ("first",) / ("first", "last")
         ref_images       : 参考图 (只 进 文本塔) —— H3 官方 的 reference 模式,
                            提示词 里 用 <Picture N> 指代 (官方 文案: @图片N)
+        num_frames       : 显式 帧数 (链式 长片 用). 不给 就 按 seconds × FPS 反推.
+                           显式 给 的 好处: 链式 长片 每个 窗口 的 帧数 **精确**,
+                           不会 因为 对齐 17n+5 而 把 一条 5 秒 的 片 撑 成 6.5 秒.
         """
         self.load()
         if images or ref_images:
@@ -711,6 +755,8 @@ class Engine:
         #
         # 不 drop 的 代价: 4bit 下 多 占 ~6.5G 显存 两台机 都 宽裕,
         # 换来 的 是 任何 次数 的 连续 出片 都 不 会 崩 —— 值.
+        if num_frames:
+            kw["num_frames"] = int(num_frames)
         res = self.pipe(prompt, duration_seconds=seconds, num_inference_steps=steps,
                         seed=seed, drop_adaln=False, **kw)
         self._last = time.time()
@@ -727,8 +773,10 @@ class Engine:
 WAN2_DEFAULT_STEPS = 40          # Wan2.2 官方 40 步 (guide 5.0 / shift 5.0)
 WAN2_FPS = 24
 WAN2_MAX_AREA = 901120           # 1280x704 = 720P, 模型 的 上限
-WAN2_FAST_DIR = os.path.expanduser("~/.ours/models/wan2-fastwan-q8")
-WAN2_BASE_DIR = os.path.expanduser("~/.ours/models/wan2-ti2v-5b")
+# 我们 自己 量化 的 Wan2.2 (统一 存放 位置) —— 4bit DiT, 比现成 q8 省 2.4G.
+WAN2_BASE_QUANT_DIR = mlx_paths.quant_dir("wan2-ti2v-5b-4bit")
+WAN2_FAST_DIR = mlx_paths.model_dir("wan2-fastwan-q8")
+WAN2_BASE_DIR = mlx_paths.model_dir("wan2-ti2v-5b")
 
 
 class Wan2Engine:
@@ -750,7 +798,7 @@ class Wan2Engine:
         env = os.environ.get("WAN2_MLX_DIR")
         if env:
             return env
-        for d in (WAN2_FAST_DIR, WAN2_BASE_DIR):
+        for d in (WAN2_FAST_DIR, WAN2_BASE_QUANT_DIR, WAN2_BASE_DIR):
             if os.path.isfile(os.path.join(d, "model.safetensors")):
                 return d
         return WAN2_FAST_DIR
