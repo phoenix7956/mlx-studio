@@ -88,7 +88,7 @@ DOCS = [
             "**免除担保**：模型与输出「AS IS」提供，无任何担保（§VII.2）。",
             "适用**香港法**，争议由**香港法院**专属管辖（§IX）。",
         ],
-        aliases=["MiniMax H3 社区许可", "minimax-h3-community"],
+        aliases=["MiniMax H3 社区许可", "MiniMax H3 Image 社区许可", "minimax-h3-community"],
     ),
     _d(
         key="krea-2",
