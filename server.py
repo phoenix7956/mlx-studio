@@ -1629,7 +1629,7 @@ class Srv:
         # 全局 串行 —— 和 视频 用 同一 把 跨进程 锁.
         with mlx_mem.gpu_lock("图片", timeout=VIDEO_WAIT_MAX):
             self.load("image")
-            self.srv.mlx.call(self.srv.engines["image"].generate,prompt,out=out,steps=int(q.get("n_steps",["4"])[0]),seed=int(q.get("seed",["0"])[0]))
+            self.mlx.call(self.engines["image"].generate,prompt,out=out,steps=int(q.get("n_steps",["4"])[0]),seed=int(q.get("seed",["0"])[0]))
         self.touch("image"); self._j({"data":[{"url":self._out_url(out)}]})
     def _v1_music(self,q):
         import time as _t

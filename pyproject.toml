@@ -29,8 +29,8 @@ voice = ["faster-whisper>=1.0"]
 dev = ["pytest>=8"]
 
 [project.urls]
-Homepage = "https://github.com/mlx-studio/mlx-studio"
-Repository = "https://github.com/mlx-studio/mlx-studio"
+Homepage = "https://github.com/phoenix7956/mlx-studio"
+Repository = "https://github.com/phoenix7956/mlx-studio"
 
 [project.scripts]
 mlx-studio = "mlx_studio_cli:main"

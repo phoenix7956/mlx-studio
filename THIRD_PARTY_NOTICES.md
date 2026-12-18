@@ -13,6 +13,7 @@ MLX Studio 主体是 **Apache-2.0** 许可（见根目录 `LICENSE`），**允�
 | `ace-step-engine/` | ACE-Step MLX 移植 | Fabrizio Salmi | MIT | `ace-step-engine/LICENSE.acestep-mlx` |
 | `ace-step-engine/acestep/third_parts/nano-vllm/` | nano-vllm | Xingkai Yu | MIT | `ace-step-engine/acestep/third_parts/nano-vllm/LICENSE` |
 | `vendor/minimax-h3_mlx_src/` | MiniMax-H3 的 MLX 移植 | [PipeNetwork/minimax-h3-mlx](https://github.com/PipeNetwork/minimax-h3-mlx) | Apache-2.0 | `vendor/minimax-h3_mlx_src/LICENSE` |
+| `port_minimax_h3_mlx/` | MiniMax-H3 的 MLX 移植 补丁层（`vendor/minimax-h3_mlx_src/` 的 修改版 副本，install.sh 会 覆盖 回去） | [PipeNetwork/minimax-h3-mlx](https://github.com/PipeNetwork/minimax-h3-mlx) | Apache-2.0 | `port_minimax_h3_mlx/NOTICE`（协议 原文 `vendor/minimax-h3_mlx_src/LICENSE`） |
 | `vendor/krea2_engine_src/` | Krea-2-Turbo 的 MLX 引擎 | [avlp12/krea2_alis_mlx](https://github.com/avlp12/krea2_alis_mlx) | Krea 2 Community License | `vendor/krea2_engine_src/LICENSE` |
 | `vendor_src/mlx_video/` | mlx-video | [Prince Canuma/mlx-video](https://github.com/PrinceCanuma/mlx-video) | MIT | `vendor_src/mlx_video/LICENSE` |
 

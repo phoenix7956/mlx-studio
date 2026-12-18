@@ -1,0 +1,30 @@
+MiniMax-H3 MLX port (MLX Studio patch layer)
+============================================
+
+This directory is a modified copy of the upstream project
+
+    minimax-h3-mlx
+    https://github.com/PipeNetwork/minimax-h3-mlx
+
+which is licensed under the Apache License, Version 2.0. The full license
+text is in ../vendor/minimax-h3_mlx_src/LICENSE (same upstream project).
+
+This is the MLX Studio patch layer ("port"). install.sh / desktop/build_app.sh
+overlay these .py files on top of vendor/minimax-h3_mlx_src/minimax_h3_mlx at
+install time (see install.sh: overlay_h3_patch).
+
+Modifications
+-------------
+Per section 4(b) of the Apache License, the files in this directory that
+differ from the vendored copy (vendor/minimax-h3_mlx_src/minimax_h3_mlx) are:
+
+  * config.py
+  * dit.py
+  * media.py
+  * pipeline.py
+
+Weights
+-------
+This source tree contains NO model weights. The MiniMax-H3 weights are
+downloaded at runtime by the user and are governed by the MiniMax H3
+Community License on Hugging Face, which is separate from this source code.

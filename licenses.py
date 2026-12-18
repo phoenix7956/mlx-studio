@@ -62,7 +62,7 @@ DOCS = [
             "唯一要求：保留版权声明 + 许可原文（§4），并随分发附带 NOTICE。",
             "商标不在授权范围内：「MLX Studio」名称与 Logo 归项目方所有。",
         ],
-        aliases=["内置 (本项目 MIT)", "内置"],
+        aliases=["内置 (本项目 Apache-2.0)", "内置"],
     ),
     _d(
         key="minimax-h3",
