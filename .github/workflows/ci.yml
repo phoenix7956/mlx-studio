@@ -44,6 +44,9 @@ jobs:
       - name: 模型目录 (model_catalog.json) 校验
         run: python3 tools/check_catalog.py
 
+      - name: port 补丁层 跟 vendor 同步
+        run: python3 tools/check_port_sync.py
+
       - name: 不 含 私人 路径 / 内网 地址 / 疑似 key
         # 按 规则 认 (不 点名 任何 人): 家目录 / 内网 IP / 疑似 key
         run: python3 tools/check_private_paths.py

@@ -250,7 +250,8 @@ class FinalLayer(nn.Module):
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.final_norm_eps)
         self.adaln_proj = AdaLayerNormModulationOut(config)
         self.video_out = nn.Linear(config.hidden_size, config.video_patch_dim, bias=True)
-        self.audio_out = nn.Linear(config.hidden_size, config.audio_latents_dim, bias=True)
+        self.audio_out = (nn.Linear(config.hidden_size, config.audio_latents_dim, bias=True)
+            if config.audio_enabled else None)
         self.hidden_size = config.hidden_size
 
     def norm_out(self, x: mx.array, temb: mx.array, timestep_indices: mx.array) -> mx.array:
@@ -330,7 +331,9 @@ class MiniMaxH3DiT(nn.Module):
 
         # 1. Per-modality input projections.
         self.video_patch_proj = nn.Linear(config.video_patch_dim, config.hidden_size, bias=True)
-        self.audio_patch_proj = nn.Linear(config.audio_latents_dim, config.hidden_size, bias=True)
+        self.audio_enabled = config.audio_enabled
+        self.audio_patch_proj = (nn.Linear(config.audio_latents_dim, config.hidden_size, bias=True)
+            if config.audio_enabled else None)
         self.condition_proj = nn.Linear(config.text_dim, config.hidden_size, bias=True)
 
         # 2. Timestep embedding, shared by every AdaLN projection.
@@ -396,7 +399,9 @@ class MiniMaxH3DiT(nn.Module):
         # 1. Project each modality and scatter the rows into the packed buffer. The text stream
         #    sets the dtype of the packed sequence.
         video_embeds = self.video_patch_proj(video_latents.astype(param_dtype(self.video_patch_proj)))
-        audio_embeds = self.audio_patch_proj(audio_latents.astype(param_dtype(self.audio_patch_proj)))
+        audio_embeds = None
+        if self.audio_enabled and audio_latents is not None:
+            audio_embeds = self.audio_patch_proj(audio_latents.astype(param_dtype(self.audio_patch_proj)))
         text = self.condition_proj(text_embeds.astype(param_dtype(self.condition_proj)))
         text = self.token_refiner(text)
 
@@ -404,7 +409,8 @@ class MiniMaxH3DiT(nn.Module):
         x = mx.zeros((B, seq_len, text.shape[-1]), dtype=text.dtype)
         x[:, text_indices] = text
         x[:, video_indices] = video_embeds.astype(text.dtype)
-        x[:, audio_indices] = audio_embeds.astype(text.dtype)
+        if audio_embeds is not None:
+            x[:, audio_indices] = audio_embeds.astype(text.dtype)
 
         # 2. One timestep embedding per distinct noise level, shared by all AdaLN projections.
         temb = self.time_embedder(timestep_embedding(timestep, self.config.timestep_input_dim))
@@ -426,5 +432,7 @@ class MiniMaxH3DiT(nn.Module):
         # 4. Both heads run over every row, then each modality's rows are selected.
         x = self.final_layer.norm_out(x, temb, timestep_indices)
         video_out = self.final_layer.video_out(x.astype(param_dtype(self.final_layer.video_out)))
-        audio_out = self.final_layer.audio_out(x.astype(param_dtype(self.final_layer.audio_out)))
-        return video_out[:, video_indices], audio_out[:, audio_indices]
+        if self.audio_enabled and self.final_layer.audio_out is not None:
+            audio_out = self.final_layer.audio_out(x.astype(param_dtype(self.final_layer.audio_out)))
+            return video_out[:, video_indices], audio_out[:, audio_indices]
+        return video_out[:, video_indices], mx.zeros((1,))

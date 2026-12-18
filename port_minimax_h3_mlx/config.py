@@ -50,6 +50,7 @@ class DiTConfig:
     norm_eps: float = 1e-5
     qk_norm_eps: float = 1e-5
     final_norm_eps: float = 1e-5
+    audio_enabled: bool = True
 
     @property
     def inner_dim(self) -> int:
