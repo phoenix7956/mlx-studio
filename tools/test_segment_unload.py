@@ -2,7 +2,7 @@
 
 跑法 (先 source 本机 env.sh):
     source ~/.ours/mlx_server/env.sh
-    /Users/feng/.venvs/mtx/bin/python tools/test_segment_unload.py --frames 22 --steps 7
+    ~/.venvs/mtx/bin/python tools/test_segment_unload.py --frames 22 --steps 7
 
 输出:
     A 段: 加载 耗时 / 每步 耗时

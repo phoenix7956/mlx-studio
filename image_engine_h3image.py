@@ -43,9 +43,25 @@ TE_SOURCE_DIR = os.path.join(MODEL_DIR, "text_encoder")
 VAE_FILE = os.path.join(MODEL_DIR, "vae", "diffusion_pytorch_model.safetensors")
 VAE_CONFIG = os.path.join(MODEL_DIR, "vae", "config.json")
 
-REMOTE_HOST = os.environ.get("H3IMAGE_REMOTE", "fmstudio@192.168.31.249")
-REMOTE_PY = os.environ.get("H3IMAGE_REMOTE_PY", "/Users/fmstudio/.venvs/h3m3/bin/python")
-REMOTE_CLI = os.environ.get("H3IMAGE_REMOTE_CLI", "/Users/fmstudio/.ours/mlx_server/h3image_cli.py")
+def _remote_host() -> str:
+    """远端 出图机 的 "user@host" —— 不 写死 任何 机器.
+
+    先 看 H3IMAGE_REMOTE; 没 有 就 复用 remote_node 的「第二台机」配置
+    (REMOTE_SSH_TARGET / ~/.ours/node.json). 都 没 配 就 返回 "".
+    """
+    host = (os.environ.get("H3IMAGE_REMOTE") or "").strip()
+    if host:
+        return host
+    try:
+        import remote_node
+        return remote_node.target()
+    except Exception:
+        return ""
+
+
+REMOTE_HOST = _remote_host()
+REMOTE_PY = os.environ.get("H3IMAGE_REMOTE_PY", "~/.venvs/h3m3/bin/python")
+REMOTE_CLI = os.environ.get("H3IMAGE_REMOTE_CLI", "~/.ours/mlx_server/h3image_cli.py")
 
 # 原生 ~16MP (4096x4096) 的 尺寸 规则: 两边 32 的倍数, 面积 16.78MP
 NATIVE_AREA = 4096 * 4096
@@ -240,6 +256,10 @@ class H3ImageEngine:
 
         参考图 要 先 scp 过去 (远端 那边 读 不 到 本地 文件).
         """
+        if not REMOTE_HOST:
+            raise RuntimeError(
+                "H3-Image 远端 没 配置 —— 设 H3IMAGE_REMOTE=user@host"
+                " (或 REMOTE_SSH_TARGET / ~/.ours/node.json)")
         gen_w, gen_h, out_w, out_h = plan_size(width, height)
         remote_png = "/tmp/h3image_%d.png" % int(time.time() * 1000)
         bits = "6"          # 默认 = 甜点 档 (跟 QUANT_DIR 一致)

@@ -37,7 +37,7 @@ def fb_gib():
 
 def main():
     d = sys.argv[1] if len(sys.argv) > 1 else \
-        "/Users/fmstudio/.ours/models/MiniMax/MiniMax-H3/FL2VA/text_encoder"
+        os.path.expanduser("~/.ours/models/MiniMax/MiniMax-H3/FL2VA/text_encoder")
     limit = int(sys.argv[2]) if len(sys.argv) > 2 else (1024 << 20)
     fs = sorted([f for f in os.listdir(d) if f.endswith(".safetensors")])
     print("目录 %s (%d 个 分片)" % (d, len(fs)), flush=True)
