@@ -305,6 +305,7 @@ VIDEO_WINDOW_IDLE_S = float(os.environ.get("MLX_VIDEO_WINDOW_IDLE_S", "120")) # 
 #   11-30 那 次 被 证伪 的 是 「步 内 限速」(缓存闸 / 工作集闸), 那 套 仍然 不 要.
 #   这里 只 管 「能不能 开工」 和 「出完 要 不要 还 内存」, 不 碰 步 的 速度.
 COMPRESSOR_LIMIT_GIB = float(os.environ.get("MLX_COMPRESSOR_LIMIT_GIB", "24"))  # 压缩器 超过 这 个 就 别 再 硬 跑
+VIDEO_WINDOW_COMPRESSOR_LIMIT_GIB = float(os.environ.get("MLX_VIDEO_WINDOW_COMPRESSOR_LIMIT_GIB", "12"))  # 窗间 水位 (2026-12-19)
 VIDEO_RUN_MIN_GIB    = float(os.environ.get("MLX_VIDEO_RUN_MIN_GIB", "8"))     # 跑 一 片 时 系统 至少 还要 有 的 可用 内存
 VIDEO_MEM_WAIT_MAX   = float(os.environ.get("MLX_VIDEO_MEM_WAIT_MAX", "600"))  # 内存 不够 时 最 多 等 多久 (秒)
 
@@ -758,6 +759,21 @@ class Srv:
                       % (time.strftime("%H:%M:%S"), wi+1, windows, VIDEO_WINDOW_IDLE_S),
                       file=sys.stderr, flush=True)
                 time.sleep(VIDEO_WINDOW_IDLE_S)
+            if wi < windows-1:
+                # 2026-12-19: 窗间 压缩器 水位 —— 涨 是 发生 在 窗 内, 只有 窗 之间 看 得 到.
+                try:
+                    _ms = mem_stat()
+                    if _ms and _ms["compressor"] > VIDEO_WINDOW_COMPRESSOR_LIMIT_GIB:
+                        print("[video] 窗间 压缩器 %.0fG -> 超 窗间 上限 %gG, 停 这 一 片"
+                              % (_ms["compressor"], VIDEO_WINDOW_COMPRESSOR_LIMIT_GIB),
+                              file=sys.stderr, flush=True)
+                        raise MemGuardError(
+                            "压缩器 已经 到 %.0fG (窗间 上限 %gG), 这 一 片 先 停; 歇 一 会 再 来."
+                            % (_ms["compressor"], VIDEO_WINDOW_COMPRESSOR_LIMIT_GIB))
+                except MemGuardError:
+                    raise
+                except Exception:
+                    pass
             if wi<windows-1:
                 from PIL import Image
                 cur=[Image.fromarray(np.ascontiguousarray(r.video[-1]))]
@@ -1312,6 +1328,11 @@ class Srv:
         if not need: return
         fr=free_gib()
         if fr is None: return
+        _ms=mem_stat()
+        if _ms and _ms["compressor"] > COMPRESSOR_LIMIT_GIB:
+            raise MemGuardError("压缩器 已经 吃到 %.0fG（上限 %gG），系统 正在 颠簸。"
+                                "先 等 一会，或 在「模型」页 卸载 占 内存 的 引擎。"
+                                % (_ms["compressor"], COMPRESSOR_LIMIT_GIB))
         reserve=self.os_reserve_gib or 0
         if fr>=need+reserve: return
         hog=[k for k in self.engines if k in ENGINE_WEIGHT_GIB]
