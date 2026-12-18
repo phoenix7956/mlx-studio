@@ -55,7 +55,7 @@ say "HOME = $REAL_HOME"
 # ================================================================= 1. 找 内核 代码
 CORE=""
 for c in "$ROOT/内核代码" "$ROOT/core" "$ROOT" \
-         "$ROOT/MLX Serve Studio.app/Contents/Resources/kernel"; do
+         "$ROOT/MLX Studio.app/Contents/Resources/kernel"; do
   if [ -f "$c/server.py" ]; then CORE="$c"; break; fi
 done
 [ -n "$CORE" ] || die "找 不 到 内核 代码 (server.py) —— 这个 包 不 完整"
@@ -625,7 +625,7 @@ say "环境 文件: $ENVF"
 # ================================================================= 5. 桌面 App
 if [ "$APP" = "1" ] || [ "$AGENT" = "1" ]; then
   A=""
-  for c in "$ROOT/MLX Serve Studio.app" "$ROOT/../desktop/MLX Serve Studio.app"; do
+  for c in "$ROOT/MLX Studio.app" "$ROOT/../desktop/MLX Studio.app"; do
     [ -d "$c" ] && A="$c" && break
   done
   # 已装 的 那份 (/Applications/…) **不 算 候选** —— 拿 它 再 装 回 去 等于 没 升级
@@ -634,25 +634,25 @@ if [ "$APP" = "1" ] || [ "$AGENT" = "1" ]; then
   if [ -z "$A" ] && [ -f "$ROOT/desktop/build_app.sh" ] && command -v swiftc >/dev/null 2>&1; then
     say "编译 桌面 App (从 desktop/ 源码) …"
     ( cd "$ROOT/desktop" && ./build_app.sh ) >/dev/null 2>&1 || true
-    B="$REAL_HOME/.ours/build/MLX Serve Studio.app"
+    B="$REAL_HOME/.ours/build/MLX Studio.app"
     [ -d "$B" ] && A="$B"
   fi
   # 编 不 出来 (没 swiftc) —— 用 上 次 编 的 那份
-  if [ -z "$A" ] && [ -d "$REAL_HOME/.ours/build/MLX Serve Studio.app" ]; then
-    A="$REAL_HOME/.ours/build/MLX Serve Studio.app"
+  if [ -z "$A" ] && [ -d "$REAL_HOME/.ours/build/MLX Studio.app" ]; then
+    A="$REAL_HOME/.ours/build/MLX Studio.app"
   fi
   # 没 swiftc / 编 不 出来 —— 退回 已装 的 那份 (至少 保证 能 跑)
-  if [ -z "$A" ] && [ -d "/Applications/MLX Serve Studio.app" ]; then
-    A="/Applications/MLX Serve Studio.app"
+  if [ -z "$A" ] && [ -d "/Applications/MLX Studio.app" ]; then
+    A="/Applications/MLX Studio.app"
   fi
   if [ -n "$A" ]; then
-    D="/Applications/MLX Serve Studio.app"
+    D="/Applications/MLX Studio.app"
     if pgrep -f MLXServeStudio >/dev/null 2>&1; then
-      osascript -e 'tell application "MLX Serve Studio" to quit' >/dev/null 2>&1 || true
+      osascript -e 'tell application "MLX Studio" to quit' >/dev/null 2>&1 || true
       sleep 2; pkill -f MLXServeStudio >/dev/null 2>&1 || true; sleep 1
     fi
     if [ "$A" != "$D" ]; then
-      [ -e "$D" ] && mv "$D" "$REAL_HOME/.Trash/MLX Serve Studio.app.$(date +%s)" 2>/dev/null || true
+      [ -e "$D" ] && mv "$D" "$REAL_HOME/.Trash/MLX Studio.app.$(date +%s)" 2>/dev/null || true
       cp -R "$A" /Applications/ && xattr -cr "$D" 2>/dev/null || true
     fi
     say "桌面 App: $D"
@@ -755,7 +755,7 @@ cat <<EOF
 
 【装 好 了】
   内核     http://127.0.0.1:$PORT
-  桌面 App /Applications/MLX Serve Studio.app
+  桌面 App /Applications/MLX Studio.app
   运行 目录 $RUNTIME
   模型 目录 $OURS/models
 
@@ -778,6 +778,6 @@ cat <<EOF
 EOF
 
 # 装 完 直接 把 界面 拉 起来 (别 让 人 再 去 点 一次)
-if [ "$APP_INSTALLED" = "1" ] && [ -d "/Applications/MLX Serve Studio.app" ]; then
-  open "/Applications/MLX Serve Studio.app" 2>/dev/null || true
+if [ "$APP_INSTALLED" = "1" ] && [ -d "/Applications/MLX Studio.app" ]; then
+  open "/Applications/MLX Studio.app" 2>/dev/null || true
 fi

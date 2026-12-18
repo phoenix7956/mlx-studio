@@ -60,7 +60,7 @@ def _http(method: str, path: str, body=None, timeout: float = 60.0):
             msg = inner.get("message") if isinstance(inner, dict) else (inner or err.get("message") or "")
         raise RuntimeError("%s %s -> HTTP %s: %s" % (method, path, e.code, msg or raw[:200]))
     except urllib.error.URLError as e:
-        raise StudioDown("连不上 MLX Studio 内核 (%s): %s —— 先 双击 打开「MLX Serve Studio.app」"
+        raise StudioDown("连不上 MLX Studio 内核 (%s): %s —— 先 双击 打开「MLX Studio.app」"
                          % (BASE, e.reason))
     except OSError as e:
         raise StudioDown("连不上 MLX Studio 内核 (%s): %s" % (BASE, e))

@@ -3,7 +3,7 @@
 """music_workbench.py — 出歌工作台 的 后端 (并 进 我们 自研 内核).
 
 原来 这个 能力 住在 独立的 桌面端 (MC 出歌工作台, tkinter). 现在 整 个 并 进
-MLX Serve Studio, 服务端 提供 三 组 端点, 前端 一 个 「音乐」 页 全 接管:
+MLX Studio, 服务端 提供 三 组 端点, 前端 一 个 「音乐」 页 全 接管:
 
   本地 出歌   POST /v1/music/generate   —— 走 MLX (ACE-Step Turbo), 秒 级 出 歌
   广场          GET  /v1/music/square     —— 我们 自己 模型 出 的 歌

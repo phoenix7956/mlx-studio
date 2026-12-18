@@ -1,4 +1,4 @@
-// MLX Serve Studio —— 桌面端 (AppKit + WKWebView)
+// MLX Studio —— 桌面端 (AppKit + WKWebView)
 // 壳子 只 做 三 件事: 保证 内核 在跑 / 把 Studio 控制台 装进 原生 窗口 / 给 菜单 与 快捷键.
 // 界面 本体 仍是 那份 逆向 复刻 的 前端 —— 与 浏览器 里 看到 的 完全 一致.
 // 用 纯 AppKit (不用 SwiftUI 宏): 这 台 机器 的 CommandLineTools 没有 SwiftUIMacros 插件.
@@ -356,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rect = NSRect(x: 0, y: 0, width: 1440, height: 900)
         window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "MLX Serve Studio"
+        window.title = "MLX Studio"
         window.setFrameAutosaveName("MLXServeStudio")
         window.center()
         window.minSize = NSSize(width: 1000, height: 640)
@@ -521,7 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         main.delegate = self
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于 MLX Serve Studio", action: #selector(about), keyEquivalent: "")
+        appMenu.addItem(withTitle: "关于 MLX Studio", action: #selector(about), keyEquivalent: "")
             .target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -561,7 +561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func about() {
         let a = NSAlert()
-        a.messageText = "MLX Serve Studio"
+        a.messageText = "MLX Studio"
         a.informativeText = "本地 内核 \(Kernel.shared.base)\n代码 \(Kernel.shared.root)\n界面 = 逆向 复刻 的 Studio 控制台"
         a.runModal()
     }

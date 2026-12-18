@@ -7,7 +7,7 @@
 # 清 什么:
 #   · /tmp 里 的 老 产物 (mx_*) 与 探针 (mlx_probe_*) —— 资料库 会 把 前缀 撞 上 的 当成 产物
 #   · 输出 目录 里 的 测试 文件 (mx_tts_probe_* / mx_tts_ref_* / mx_tts_blend_* / mx_smoke_*)
-#   · /Applications 里 的 旧 版 App 备份 (MLX Serve Studio.app.old.*)
+#   · /Applications 里 的 旧 版 App 备份 (MLX Studio.app.old.*)
 #   · 旧 的 内核 缓存 (__pycache__ / .pyc)
 #   · 旧 的 用户 缓存 (~/Library/Caches/com.ours.*)
 #   · --deep: 闭源 MLX-Serve 的 残留 (~/.mlx-serve) + 开发 用 的 内核 launchd
@@ -56,7 +56,7 @@ done
 purge "输出 目录 里 的 测试 文件" "${TESTF[@]}"
 
 # —— 3. 旧 版 App 备份 ——
-purge "旧 版 App 备份" "/Applications/MLX Serve Studio.app.old."* "/Applications/MLX-Serve.app.old."* 2>/dev/null || true
+purge "旧 版 App 备份" "/Applications/MLX Studio.app.old."* "/Applications/MLX-Serve.app.old."* 2>/dev/null || true
 
 # —— 4. 内核 缓存 ——
 find "$OURS/mlx_server" -name "__pycache__" -type d -maxdepth 3 2>/dev/null | while read -r d; do rm -rf "$d" 2>/dev/null; done

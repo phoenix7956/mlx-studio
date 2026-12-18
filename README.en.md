@@ -75,7 +75,7 @@ cd mlx-studio
 Afterwards:
 
 - The kernel listens on `http://127.0.0.1:11251` and starts at login (launchd `com.ours.mlxstudio`)
-- The desktop app is installed to `/Applications/MLX Serve Studio.app`
+- The desktop app is installed to `/Applications/MLX Studio.app`
 - **Model weights are not shipped** — open the Models page and hit Download, or pull them yourself
 
 Useful flags:

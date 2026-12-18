@@ -2,6 +2,6 @@
    The app's own UI is hard-coded Chinese; this only covers the *system*
    strings (open/save panel, WebKit context menu) so they match the OS. */
 
-CFBundleName = "MLX Serve Studio";
-CFBundleDisplayName = "MLX Serve Studio";
+CFBundleName = "MLX Studio";
+CFBundleDisplayName = "MLX Studio";
 CFBundleGetInfoString = "Local MLX inference console (music / images / chat)";

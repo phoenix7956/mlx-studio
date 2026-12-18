@@ -71,7 +71,7 @@ cd mlx-studio
 装完：
 
 - 内核跑在 `http://127.0.0.1:11251`，开机自启（launchd `com.ours.mlxstudio`）
-- 桌面 App 装到 `/Applications/MLX Serve Studio.app`
+- 桌面 App 装到 `/Applications/MLX Studio.app`
 - **模型权重不随安装包分发** —— 打开「模型」页点「下载」，或者用界面选好参数自己下
 
 常用参数：

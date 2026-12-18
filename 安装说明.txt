@@ -1,4 +1,4 @@
-MLX Serve Studio 1.3 —— 桌面端安装说明
+MLX Studio 1.3 —— 桌面端安装说明
 =====================================
 
 【装 —— 只有 一 条 路】
@@ -18,7 +18,7 @@ MLX Serve Studio 1.3 —— 桌面端安装说明
     · 出图引擎      ~/.ours/vendor/krea2_engine_src/     (Krea-2-Turbo MLX)
     · 推理环境      ~/.venvs/mlxstudio/                 (mlx / numpy / mlx-audio)
     · 出歌环境      ~/.venvs/ace/                       (torch / diffusers, ~2GB)
-    · 桌面 App      /Applications/MLX Serve Studio.app
+    · 桌面 App      /Applications/MLX Studio.app
     · 开机自启      ~/Library/LaunchAgents/com.ours.mlxstudio.plist  (端口 11251)
     · 产物目录      ~/Documents/MLX Studio 输出/
     · ffmpeg       ~/.ours/bin/ffmpeg                   (静态 arm64, 出片 压 mp4 用;
@@ -59,7 +59,7 @@ MLX Serve Studio 1.3 —— 桌面端安装说明
 
 【卸载】
   launchctl unload ~/Library/LaunchAgents/com.ours.mlxstudio.plist
-  rm -rf /Applications/"MLX Serve Studio.app" ~/.ours/mlx_server ~/.ours/vendor \
+  rm -rf /Applications/"MLX Studio.app" ~/.ours/mlx_server ~/.ours/vendor \
          ~/.ours/ace-step-engine ~/.venvs/mlxstudio ~/.venvs/ace
   (模型 权重 在 ~/.ours/models, 想 留 就 别 删)
 

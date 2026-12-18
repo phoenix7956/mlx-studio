@@ -109,7 +109,7 @@ MLX_STUDIO_URL=http://192.168.x.x:11251 ~/.ours/bin/mlx-mcp
 ```
 
 输出内核状态、模型数量、工具数量。连不上内核会直接告诉你「先双击打开
-MLX Serve Studio.app」，不会静默失败。
+MLX Studio.app」，不会静默失败。
 
 ## 许可
 

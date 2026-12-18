@@ -2,7 +2,7 @@
 # 把 桌面端 Studio 打 成 可以 装 进 mac 的 安装包 (DMG 拖拽版 + ZIP 版).
 #
 # 安装包里 有:
-#   MLX Serve Studio.app   桌面 App (自带 内核)
+#   MLX Studio.app   桌面 App (自带 内核)
 #   install.sh             一键 安装 (内核代码/引擎/依赖/开机自启)
 #   内核代码/              内核 + 出片/出图 引擎 源码
 #   出歌引擎/              ACE-Step 出歌 引擎 源码
@@ -23,7 +23,7 @@ DSCL_HOME="$(dscl . -read "/Users/$(whoami)" NFSHomeDirectory 2>/dev/null | awk 
 [ -d "$DSCL_HOME" ] && REAL_HOME="$DSCL_HOME"
 ACE_ENGINE="$REAL_HOME/.ours/ace-step-engine"
 # 构建 产物 在 ~/.ours/build/ (不 在 桌面 上 —— 免得 Launchpad 冒 同名 图标)
-OUT_APP="${MLX_APP_OUT:-$REAL_HOME/.ours/build}/MLX Serve Studio.app"
+OUT_APP="${MLX_APP_OUT:-$REAL_HOME/.ours/build}/MLX Studio.app"
 
 rm -rf "$OUT"; mkdir -p "$OUT"
 mkdir -p "$STAGE"
@@ -119,7 +119,7 @@ cat > "$STAGE/安装到本机.command" <<'CMD'
 #!/bin/bash
 set -e
 cd "$(dirname "$0")"
-echo "== 装 MLX Serve Studio (内核 + 引擎 + 依赖 + 开机自启) =="
+echo "== 装 MLX Studio (内核 + 引擎 + 依赖 + 开机自启) =="
 if bash ./install.sh --app; then
   echo
   echo "装 完 了 —— 桌面 App 已 打开; 模型 权重 去 界面「模型」页 点「下载」."

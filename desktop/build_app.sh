@@ -1,5 +1,5 @@
 #!/bin/bash
-# 构建 MLX Serve Studio.app —— 自带 图标 + 内核 代码, 可以 直接 拷 到 别的 mac 上 装.
+# 构建 MLX Studio.app —— 自带 图标 + 内核 代码, 可以 直接 拷 到 别的 mac 上 装.
 set -e
 cd "$(dirname "$0")"
 ROOT="$(cd .. && pwd)"                       # 内核 代码 目录 (mlx_server/)
@@ -7,7 +7,7 @@ ROOT="$(cd .. && pwd)"                       # 内核 代码 目录 (mlx_server/
 [ -f "$ROOT/server.py" ] || ROOT="$ROOT/实现代码"
 VENDOR="$ROOT/../_vendor"                   # 厂商 源码 (出图 / 出片)
 [ -d "$VENDOR" ] || VENDOR="$HOME/Desktop/rea/ours/_vendor"
-APP="MLX Serve Studio.app"
+APP="MLX Studio.app"
 ICON="$(pwd)/AppIcon.icns"                  # 图标
 
 # 构建 产物 **不 放 在 桌面** —— 桌面 上 每 多 一个 .app, Launchpad 就 多 一 个 同名 图标.
@@ -16,7 +16,7 @@ REAL_HOME="$HOME"
 DSCL_HOME="$(dscl . -read "/Users/$(whoami)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
 [ -d "$DSCL_HOME" ] && REAL_HOME="$DSCL_HOME"
 OUT_DIR="${MLX_APP_OUT:-$REAL_HOME/.ours/build}"
-OUT_APP="$OUT_DIR/MLX Serve Studio.app"
+OUT_APP="$OUT_DIR/MLX Studio.app"
 mkdir -p "$OUT_DIR"
 rm -rf "$OUT_APP"
 mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"

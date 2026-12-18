@@ -5,7 +5,7 @@
     mlx-studio --open          # 起 好 自动 开 浏览器
     mlx-studio --port 11252    # 换 端口
 
-桌面 App (MLX Serve Studio.app) 用 的 是 同一 份 内核 代码 —— 只是 换 个 壳.
+桌面 App (MLX Studio.app) 用 的 是 同一 份 内核 代码 —— 只是 换 个 壳.
 """
 import argparse
 import os

@@ -1,6 +1,6 @@
-# MLX Serve Studio —— 桌面端
+# MLX Studio —— 桌面端
 
-**双击 `MLX Serve Studio.app` 就 用，不需要浏览器。**
+**双击 `MLX Studio.app` 就 用，不需要浏览器。**
 
 ## 它是什么
 
@@ -24,11 +24,11 @@
 
 ## 命令行参数（自测用）
 
-构建产物在 `~/.ours/build/MLX Serve Studio.app`（**不放桌面** —— 桌面上每多一个 `.app`，
+构建产物在 `~/.ours/build/MLX Studio.app`（**不放桌面** —— 桌面上每多一个 `.app`，
 Launchpad 就多一个同名图标；装好的那一个在 `/Applications`）。
 
 ```bash
-A="$HOME/.ours/build/MLX Serve Studio.app/Contents/MacOS/MLXServeStudio"
+A="$HOME/.ours/build/MLX Studio.app/Contents/MacOS/MLXServeStudio"
 "$A" --port 11299      # 换端口
 "$A" --url "/#library" # 直达 某个 页面
 "$A" --snapshot a.png  # 载入完导图后退出
@@ -57,12 +57,12 @@ A="$HOME/.ours/build/MLX Serve Studio.app/Contents/MacOS/MLXServeStudio"
 > 连接 地址 不 写死 在 代码 里 —— 设 `REMOTE_SSH_TARGET=user@host`,
 > 或 写 `~/.ours/node.json`（`{"target": "user@host"}`）。
 
-- 桌面放一个 **符号链接** `MLX Serve Studio.app` → `~/.ours/build/MLX Serve Studio.app`，
+- 桌面放一个 **符号链接** `MLX Studio.app` → `~/.ours/build/MLX Studio.app`，
   双击即开（要 的是 那 一 份 唯一 的 app，别 在 桌面 再 放 实体 副本）。
 - 内核**不跑在桌面那份代码上**：macOS 上 launchd 读 `~/Desktop` 会被挡住（`open()` 挂死），
   实际跑 `~/.ours/mlx-serve-studio/`，由 `com.ours.mlxserve.studio` LaunchAgent 常驻，
   端口 `127.0.0.1:11251`、`node=remote`。
-- 桌面交付目录是唯一真源：`启动 MLX Serve Studio.command` 每次先 rsync 到 `~/.ours` 再开 App。
+- 桌面交付目录是唯一真源：`启动 MLX Studio.command` 每次先 rsync 到 `~/.ours` 再开 App。
 
 细节见 `../docs/标准工作流.md`。
 
@@ -82,7 +82,7 @@ A="$HOME/.ours/build/MLX Serve Studio.app/Contents/MacOS/MLXServeStudio"
 DMG 挂载后内容：
 
 ```
-MLX Serve Studio.app/     ← 原生壳（AppKit + WKWebView）+ 内核代码 + 图标
+MLX Studio.app/     ← 原生壳（AppKit + WKWebView）+ 内核代码 + 图标
 安装说明.txt
 安装到本机.command        ← 双击就装到 /Applications 并打开
 ```
@@ -90,10 +90,10 @@ MLX Serve Studio.app/     ← 原生壳（AppKit + WKWebView）+ 内核代码 + 
 ## 装
 
 1. 打开 DMG
-2. 把 `MLX Serve Studio.app` 拖进「应用程序」
+2. 把 `MLX Studio.app` 拖进「应用程序」
 3. 第一次打开会被 Gatekeeper 拦（没 Apple 开发者证书，只有 ad-hoc 签名）：
    - 右键点 App → 「打开」→「打开」，或者
-   - `xattr -cr "/Applications/MLX Serve Studio.app"`
+   - `xattr -cr "/Applications/MLX Studio.app"`
 
 ## 三种用法
 
@@ -102,7 +102,7 @@ MLX Serve Studio.app/     ← 原生壳（AppKit + WKWebView）+ 内核代码 + 
 #    内核没起来时，点中间「启动内核」按钮（App 自带 run_local_dev.sh）
 
 # B) 指向局域网里已有内核的机器（那台有权重，这台只当界面）
-open -a "/Applications/MLX Serve Studio.app" --args --server <内网机器IP>:11251
+open -a "/Applications/MLX Studio.app" --args --server <内网机器IP>:11251
 
 # C) 命令行参数
 --port 11251            # 内核端口
