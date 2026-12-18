@@ -947,7 +947,18 @@ def apply_limits(reserve_gib=None, mem_gib=None, cache_gib=None, verbose=True):
         # 把 权重 钉 住 (wired) —— macOS 就 不会 压缩 它们.
         # 不 钉 的 话, 一 旦 内存 紧, 权重 被 压缩 → GPU 每次 读 都 要 CPU 解压
         # (28 秒/步 → 120 秒/步), 压 太狠 直接 死等.
-        wired = float(os.environ.get("MLX_WIRED_LIMIT_GIB", "0"))
+        _wired_raw = (os.environ.get("MLX_WIRED_LIMIT_GIB", "0") or "0").strip().lower()
+        if _wired_raw in ("auto", "on", "yes"):
+            # 2026-12-19: auto = GPU 建议 工作集 的 7/8 (249: 68G, 本机: 94G).
+            #   wired 钉 住 权重 → macOS 不 压缩; 必须 配
+            #   MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=1000 (mlx#4609/#4633:
+            #   macOS 在 GPU 空闲 后 会 把 residency 收走).
+            wired = round(gpu_ws * 0.875, 1)
+        else:
+            try:
+                wired = float(_wired_raw)
+            except ValueError:
+                wired = 0.0
         if wired > 0:
             # ⚠ 别 把 这个 设 太 小: 权重 常驻 49.2G, 钉 52G 的话 激活 只 剩 ~3G,
             #   再 多 要 一点 显存 就 **卡 死** (GPU 0%, 分配 等 不 到) —— 这 就是
