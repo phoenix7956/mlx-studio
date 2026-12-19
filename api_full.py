@@ -590,12 +590,6 @@ def model_entries(srv):
             # mlx_lm 有没有 这个 架构 的 实现 —— 没有 = 权重 在 盘 里 但 MLX 跑不了
             "loadable": it.get("loadable", True),
             "note": it.get("note", ""),
-            # 出片 的 默认 参数 (步数/帧数/画布) —— catalog 里 写 的 是 真 值,
-            # 前端 照 这 个 填 表, 界面 跟 引擎 永远 一致 (别 再 前端 写死 一 份).
-            "steps": it.get("steps") or 0,
-            "frames": it.get("frames") or 0,
-            "width": it.get("width") or 0,
-            "height": it.get("height") or 0,
             # 出图 模型 的 「上限配置 / 实测 / 许可」 —— 界面 上 直接 摆 一 张
             # 对比表 (Krea-32 步 vs Z-Image-9 步 vs MOSS-50 步), 不 让 用户 自个儿 猜.
             "max_steps": it.get("max_steps") or 0,
@@ -1074,6 +1068,8 @@ def chat_completions(srv, h, b):
         sent_c = 0
         sent_r = 0
         tool_mode = False
+        rsn = ""
+        ctt = ""
         def _gen():
             # ⚠ 生成 必须 跑 在 **MLX 线程** 上 (同 加载 线程):
             #   MLX 的 scheduler 是 线程本地 的 —— 跨 线程 用 权重/缓存 会 抛
@@ -1082,7 +1078,7 @@ def chat_completions(srv, h, b):
             #   ThreadLocalStream, 但 **前缀缓存 跨 轮 复用 就 炸** —— 缓存 里 的 KV
             #   绑 在 上一个 请求 线程 的 stream 上.
             #   现在: HTTP 线程 只 等, 生成 全 在 MLX 线程; SSE 也 由 MLX 线程 直接 写.
-            nonlocal first_at, ntok, full, sent_c, sent_r, tool_mode
+            nonlocal first_at, ntok, full, sent_c, sent_r, tool_mode, rsn, ctt
             for piece in eng.stream(prompt, max_tokens=max_tokens, think_budget=tb,
                                     temp=temp, top_p=top_p, top_k=top_k):
                 if not first_at:

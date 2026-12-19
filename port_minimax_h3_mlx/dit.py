@@ -27,11 +27,15 @@ from __future__ import annotations
 
 import math
 import os
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from .config import MODALITY_NUM, DiTConfig
+
+if TYPE_CHECKING:
+    from .adaln import ModulationCache
 
 
 def _block_eval_enabled() -> bool:

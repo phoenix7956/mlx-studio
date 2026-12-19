@@ -78,7 +78,7 @@ def pick_python():
 
 
 def download():
-    py = pick_hf_python()
+    py = pick_python()
     if not py:
         print("[失败] 没 找到 带 huggingface_hub 的 python —— "
               "先 装: pip install huggingface_hub", file=sys.stderr)

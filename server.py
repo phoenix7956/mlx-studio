@@ -583,7 +583,7 @@ class Srv:
                 "gen_count":cnt,"gen_err":er,"gen_bytes":byt,"rss_gib":round(self.rss_gib(),1),"idle_s":getattr(self,"idle_evict_secs",IDLE_S),
                 # 原版 指标 名 (MECHANICS §6) —— 壳 的 监控 卡 也 认 这 套
                 "prompt_tokens":self.prompt_tokens,"generation_tokens":self.generation_tokens,
-                "req_ok":self.req_ok,"req_err":self.req_err,"running":self.running,
+                "req_ok":self.req_ok,"req_err":self.req_err,
                 "gpu_utilization_pct":round(gpu_util_pct(),1),
                 "mlx_active_bytes":mla,"mlx_cache_bytes":mlc,
                 "prefix_cache_hits":0,"prefix_cache_queries":0,"start_time":self.start_time,
@@ -1937,7 +1937,7 @@ class H(BaseHTTPRequestHandler):
             html=_ui.console_html()
             # 把 服务 端 的 真实 地址 注入 页面 —— 页面 在 opaque origin (file:// / 代理) 下
             # location.origin 会 是 "null", 界面 上 的 「此服务器」 就 没 地址 可 显示.
-            host=self.headers.get("Host") or "127.0.0.1:%d"%PORT
+            host=self.headers.get("Host") or "127.0.0.1:%d" % self.server.server_address[1]
             base="http://"+host
             html=html.replace("</head>",
                 "<script>window.__MLX_BASE__=%s;</script></head>"

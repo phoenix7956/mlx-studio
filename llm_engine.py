@@ -67,7 +67,7 @@ def extract_tool_calls(text):
     返回 (干净正文, tool_calls 列表). 客户端 (盘古 等) 认 的 是 OpenAI 的
     choices[0].message.tool_calls —— 不 转换 的话 客户端 只 看到 一段 文本.
     """
-    import json as _json
+    import json
     calls = []
     def _sub(m):
         raw = m.group(1)
@@ -75,7 +75,7 @@ def extract_tool_calls(text):
             obj = json.loads(raw)
         except Exception:
             try:
-                obj = json.loads(_json.dumps(raw))
+                obj = json.loads(json.dumps(raw))
             except Exception:
                 return m.group(0)
         if not isinstance(obj, dict):
@@ -477,6 +477,15 @@ class LLMEngine:
     def stream(self, prompt, max_tokens=256, think_budget=DEFAULT_THINK_BUDGET, temp=0.6,
                top_p=0.9, top_k=0):
         """逐 片段 产出 (给 chat/completions 与 /v1/messages 的 SSE)."""
+        # 多模态 (VLM) 模型 走 worker 进程：它 没有 mlx_lm 的 tokenizer，直接进
+        # _iter/_raw_stream 会 `TokenizerWrapper(None)` → "'NoneType' object has
+        # no attribute 'decode'" (2026-12-17 线上 err.log 里 两次)。
+        if self._vlm_kind() in self.VLM_MODEL_TYPES:
+            self.load()
+            text = self._vlm_generate(prompt, max_tokens, temp)
+            if text:
+                yield text
+            return
         for piece in self._iter(prompt, max_tokens, think_budget, temp=temp,
                                 top_p=top_p, top_k=top_k):
             yield piece
@@ -560,7 +569,7 @@ class LLMEngine:
     def _is_chatml(self):
         """模型 是 不是 Qwen 系 (要 用 ChatML 模板)."""
         try:
-            cfg = os.path.join(MODEL, "config.json")
+            cfg = os.path.join(self.path, "config.json")
             import json as _json
             c = _json.load(open(cfg))
             mt = str(c.get("model_type") or "")
