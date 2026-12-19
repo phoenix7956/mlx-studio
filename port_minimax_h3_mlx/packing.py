@@ -28,7 +28,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import numpy as np
 
-from .config import TAG_AUDIO, TAG_TEXT, TAG_VIDEO
+from .config import TAG_AUDIO, TAG_VIDEO
 
 # MiniMax-H3 generates at a fixed 24 fps and was released for a 768-pixel short edge only, with a
 # soft area cap of 768x1344 and both axes rounded to a multiple of 32.

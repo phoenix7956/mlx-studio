@@ -221,7 +221,6 @@ class LLMEngine:
     # ---------------- 前缀 KV 缓存 (2026-12-13) ----------------
     def _cache_prompt_ids(self, prompt):
         """把 prompt 文本 变成 token ids (跟 mlx_lm 的 编码 口径 一致)."""
-        import mlx.core as mx
         tok = self.tokenizer
         bos = getattr(tok, "bos_token", None)
         add_special = (bos is None) or (not str(prompt).startswith(str(bos)))
@@ -240,7 +239,6 @@ class LLMEngine:
           2. 把 缓存 裁剪 到 n (裁不掉 ⇒ 这轮 不 用 缓存)
           3. prompt 只 传 ids[n:]
         """
-        import mlx.core as mx
         from mlx_lm.models.cache import (make_prompt_cache, trim_prompt_cache,
                                         can_trim_prompt_cache)
         ids = self._cache_prompt_ids(prompt)

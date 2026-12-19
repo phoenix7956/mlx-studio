@@ -554,8 +554,6 @@ class Engine:
         mlx_vlm 自己 是 用 masked_scatter: 把 图 特征 按 位置 填 进 文本 embedding,
         不 参与 广播. 这里 照 同样 的 做法 自己 走 一遍.
         """
-        import mlx.core as mx
-        import numpy as np
         if getattr(te, "_ours_scatter_fixed", False):
             return
         orig_encode = te.encode

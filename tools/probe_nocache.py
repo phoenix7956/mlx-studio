@@ -100,13 +100,13 @@ def main():
 
     if args.what in ("te", "all"):
         t0 = time.time()
-        te = ENG._new_text_encoder(load_vision=True)
+        ENG._new_text_encoder(load_vision=True)
         print("[probe] 文字塔 装 好: %.1f 秒" % (time.time() - t0), flush=True)
         show("装完 文字塔", mx)
 
     if args.what in ("vae", "all"):
         t0 = time.time()
-        vae = load_video_vae(Path(ENG.MLX_ROOT) / "video_vae")
+        load_video_vae(Path(ENG.MLX_ROOT) / "video_vae")
         print("[probe] VAE 装 好: %.1f 秒" % (time.time() - t0), flush=True)
         show("装完 VAE", mx)
 

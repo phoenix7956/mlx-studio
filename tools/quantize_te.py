@@ -41,7 +41,6 @@ def main():
     from mlx.utils import tree_flatten
 
     import engine as ENG
-    from minimax_h3_mlx.quantize import apply_te_quantization_structure
     from minimax_h3_mlx.text_encoder import MiniMaxH3TextEncoder
 
     src = Path(args.src) if args.src else (Path(ENG.MLX_ROOT) / "text_encoder")

@@ -7,7 +7,6 @@
 """
 import ctypes
 import struct
-import sys
 
 
 IOKIT = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/IOKit.framework/IOKit")

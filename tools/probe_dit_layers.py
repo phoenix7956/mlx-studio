@@ -84,7 +84,7 @@ def main():
 
     t0 = time.time()
     print("[probe] 开始 生成 (秒=%.1f) ..." % args.sec, flush=True)
-    res = eng.generate("a cinematic shot of a rainy street at night",
+    eng.generate("a cinematic shot of a rainy street at night",
                        seconds=args.sec, steps=args.steps, seed=7,
                        width=args.width, height=args.height)
     print("[probe] 跑 通 了! 用时 %.1f 秒" % (time.time() - t0), flush=True)

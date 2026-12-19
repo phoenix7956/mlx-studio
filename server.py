@@ -5,7 +5,7 @@
 /v1/* = 壳 兼 容 层 (MLX-Serve Studio 壳 直 接 调 这 组 端 点), 打 我 们 自 己 的 内 核."""
 import os, sys, time, json, threading, argparse, subprocess, queue, re
 import hashlib, base64
-from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
 import api_full
 import outputs
@@ -1023,6 +1023,8 @@ class Srv:
             self.video_lock.release()
         # 出完不卸 — 只由 置 闲 计 时 器 (30min) 或 手 动 /unload 决 定 卸
         self.touch("video")
+        if hold:
+            self.keepalive(sid)   # 用 过 就 续 命, 别 让 30min 会话 过期
         with self.metrics_lock:
             self.gen_count+=1; self.gen_bytes+=int(res.video.shape[0])
         # 可选回传: local_out=<dir> 时, 把产物 scp 到调用方本机, 返回本机真实路径
@@ -1318,7 +1320,8 @@ class Srv:
             return True
         try:
             for s in (self.sessions or {}).values():
-                if s.get("kind")==kind: return True
+                # 过期 会话 (30 分钟 没 续) 不 算 「还 在 用」 —— 跟 session_active 同 口径
+                if s.get("kind")==kind and time.time()-s.get("last",0)<30*60: return True
         except Exception:
             pass
         return False
@@ -1565,7 +1568,8 @@ class Srv:
         两段式: POST /release_task 拿 task_id -> 轮询 POST /query_result -> GET /v1/audio?path=... 落盘.
         有 词 (lyrics 非 空) -> 不 框 死 时 长 (ACE 自 适 应), 歌 长 度 由 词 决 定.
         无 词 -> 按 sec 框 死 (audio_duration)."""
-        import urllib.request, urllib.parse, time as _t2
+        import urllib.request
+        import urllib.parse
         # 出歌 服务 可能 被 置闲 计时器 卸 了 —— 出歌 前 自 愈 (拉 起来),
         # 别 因为 服务 没 起 就 静默 退化 成 程序化 假 合成.
         if not _ace_running():
@@ -1639,13 +1643,11 @@ class Srv:
             return {"error":f"出 歌 失 败 (ACE {ACE_MUSIC}): {e}","via":"ace"}
 
     def _v1_video(self,q):
-        import time as _t
         sid=q.get("session",[None])[0]
         prompt=q.get("prompt",[None])[0] or q.get("model",[None])[0] or ""
         sec=float(q.get("seconds",["5"])[0]); steps=int(q.get("steps",["8"])[0]); seed=int(q.get("seed",["0"])[0])
         return self._do_video({"prompt":[prompt],"sec":[str(sec)],"steps":[str(steps)],"seed":[str(seed)],"session":[sid]})
     def _v1_image(self,q):
-        import time as _t
         prompt=q.get("prompt",[""])[0]; out=outputs.path_for("image","mx_v1_img","png")
         # 全局 串行 —— 和 视频 用 同一 把 跨进程 锁.
         with mlx_mem.gpu_lock("图片", timeout=VIDEO_WAIT_MAX):
@@ -1653,7 +1655,6 @@ class Srv:
             self.mlx.call(self.engines["image"].generate,prompt,out=out,steps=int(q.get("n_steps",["4"])[0]),seed=int(q.get("seed",["0"])[0]))
         self.touch("image"); self._j({"data":[{"url":self._out_url(out)}]})
     def _v1_music(self,q):
-        import time as _t
         prompt=q.get("prompt",[""])[0]
         lyrics=q.get("lyrics",[""])[0]; lang=q.get("lang",["en"])[0]
         r=self._music(prompt,q.get("seconds",["30"])[0],lyrics=lyrics,lang=lang)
@@ -2986,7 +2987,6 @@ def _model_dir(it, local=None):
     if "/" not in pull:
         return None
     org,name=pull.split("/",1)
-    home=os.path.expanduser("~")
     bases=[os.path.join(mlx_paths.MODELS_DIR,"models"),
            mlx_paths.MODELS_DIR,
            os.path.join(mlx_paths.MODELS_DIR,"mlm"),
@@ -3038,7 +3038,6 @@ def _catalog_items():
 
 
 def _models_resp(extra_dirs=None, scanned=None):
-    import json
     base=_catalog_items()
     out=[]
     seen=set()
@@ -3433,7 +3432,20 @@ def main():
         request_queue_size = 256
         daemon_threads = True
         allow_reuse_address = True
-    HttpSrv((a.host,a.port),H).serve_forever()
+    # 刚 被 guard/launchd 重启 时, 旧 进程 的 端口 还 没 释放 → bind 直接 OSError 48;
+    # launchd 会 一次 次 重试 并 打 traceback。这里 自己 等 最多 30 秒。
+    import errno as _errno
+    _t0 = time.time()
+    while True:
+        try:
+            HttpSrv((a.host,a.port),H).serve_forever()
+            break
+        except OSError as _e:
+            if getattr(_e, "errno", None) != _errno.EADDRINUSE or time.time() - _t0 > 30:
+                raise
+            print("[mlx_server] 端口 %d 还 被 旧 进程 占着, 重试 …" % a.port,
+                  file=sys.stderr, flush=True)
+            time.sleep(1)
 def _music_duration_route(H, b):
     """「自动时长」预估 —— 内核 算, 界面 只 显示 (免得 两 套 算法 跑偏)."""
     try:

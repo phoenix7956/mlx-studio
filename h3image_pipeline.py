@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -29,7 +28,6 @@ import mlx.core as mx
 import numpy as np
 
 from minimax_h3_mlx.adaln import ModulationCache, drop_adaln_weights
-from minimax_h3_mlx.config import TAG_TEXT, TAG_VIDEO
 from minimax_h3_mlx.load import load_dit
 from minimax_h3_mlx.packing import (
     PackedSequence,

@@ -15,7 +15,6 @@
     不是 "杀完 要 等".
     所以 现在 用 这个 探针 代替 盲等: 驱动 好 了 就 立刻 开工.
 """
-import os
 import sys
 import time
 

@@ -61,7 +61,6 @@ def main():
     args = ap.parse_args()
     os.environ["H3M_SEGMENT_POOL"] = args.mode
 
-    import mlx.core as mx
     from engine import Engine
     # 服务端 启动 时 也 走 这一 句 (server.py: mlx_mem.apply_limits) —— 测试 要 一样,
     # 否则 MLX_CACHE_LIMIT_GIB 不 生效 (缓存 上限 = 内存 上限 → 一路 涨).

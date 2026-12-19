@@ -1,6 +1,7 @@
 """我们 自己 的 出 歌 引 擎 — ACE-Step (本机不动, 本 地 权 重 + MLX).
 权 重 拉 到 ~/.ours/models/ace-step/ 后 就 能 跑."""
-import os, sys, gc, time, tempfile
+import os
+import gc
 MODEL_DIR = os.path.expanduser("~/.ours/models/ace-step")
 class MusicEngine:
     def __init__(self):

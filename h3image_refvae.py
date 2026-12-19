@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import math
-import os
 
 import mlx.core as mx
 import numpy as np

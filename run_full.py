@@ -78,12 +78,12 @@ def parse_shots(path):
     return out
 def main():
     _batch_fh=_take_batch_lock()      # 一次 只 跑 一个 跑批 (见 _take_batch_lock)
+    _ = _batch_fh                      # 保住 文件句柄 (flock 靠 它 活着)
     P=read_params()
     shots=P.get("shots",["/tmp/mv_zh_shots.txt","/tmp/mv_en_shots.txt"])
     # 每 个 脚 本 自 成 一 组, 组 名 取 文 件 名 干 (去 掉 _shots.txt 尾 缀)
     groups=[]
     for sp in shots:
-        import os
         gname=os.path.splitext(os.path.basename(sp))[0].replace("_shots","") or "g"
         ps=parse_shots(sp)
         groups.append((gname,ps))

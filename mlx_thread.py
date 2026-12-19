@@ -42,6 +42,9 @@ class _MLXWorker:
         self._ready.set()
         while True:
             fn, box = self._q.get()
+            if box.get("cancel"):
+                box["done"].set()
+                continue
             try:
                 box["r"] = fn()
             except BaseException as e:      # noqa: BLE001 —— 原样 交回 给 调用方
@@ -60,6 +63,9 @@ class _MLXWorker:
         box = {"done": threading.Event()}
         self._q.put((fn, box))
         if not box["done"].wait(timeout):
+            # 超时 = 调用方 不再 等 这个 任务 了 —— 若 它 还 在 队列 里 排队, 打 上
+            # cancel, 轮到 它 时 直接 跳过 (已经 在 跑 的 没办法 中断)。
+            box["cancel"] = True
             raise TimeoutError("MLX 专属 线程 超时 (%ss)" % timeout)
         if "e" in box:
             raise box["e"]

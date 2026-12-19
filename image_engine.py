@@ -1,6 +1,8 @@
 """我们 自己 的 出 图 引擎 — Krea-2-Turbo (开源 krea2_engine) + MLX.
 权重全 在 本 地, 不 碰 远端."""
-import os, sys, time, gc
+import os
+import sys
+import gc
 # Kernel code lives in two places: the rea vendor dir (this repo) and the
 # shared ~/.ours path. Try both so the module works on either host.
 for _p in (

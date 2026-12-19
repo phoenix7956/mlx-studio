@@ -278,7 +278,6 @@ def _idle_unload():
 
 def _reader():
     """读 引擎 的 stdout (JSON-lines), 把 事件 塞 进 队列."""
-    global _proc
     proc = _proc
     try:
         for line in proc.stdout:

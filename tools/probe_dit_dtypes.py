@@ -11,7 +11,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def main():
-    import mlx.core as mx
     import engine as ENG
     from minimax_h3_mlx.dit import param_dtype
 

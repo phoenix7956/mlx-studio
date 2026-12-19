@@ -29,7 +29,6 @@ import urllib.parse
 import urllib.request
 
 import outputs
-import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 

@@ -995,7 +995,6 @@ def trim(tag=""):
     before = mlx_mem()
     gc.collect()
     try:
-        import mlx.core as mx
         sync()          # 先 让 GPU 排空 —— 见 sync() 注释 (死等 的 根因)
     except Exception:
         pass

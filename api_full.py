@@ -945,7 +945,6 @@ def _record_gen_timing(srv, t0, first_at, ntok, plen):
     """把 生成 计时 喂 给 监控 卡 (decode tok/s / 首字延迟 / prefill tok/s)."""
     try:
         now = time.time()
-        total = max(1e-6, now - t0)
         if first_at:
             ttft = (first_at - t0) * 1000.0
             dec = (ntok / max(1e-6, now - first_at)) if ntok else 0.0
@@ -1677,11 +1676,9 @@ def audio_transcriptions(srv, h, b):
     """POST /v1/audio/transcriptions: multipart 文件 -> 文本 (faster-whisper)."""
     files = b.get("__files__") or {}
     data = None
-    name = None
     for k, v in files.items():
         if k in ("file", "audio", "audio_file") or k.startswith("file"):
             data = v.get("data")
-            name = v.get("filename")
             break
     if data is None:
         err(h, 400, "missing 'file' (multipart upload of an audio file)", param="file")
@@ -1742,7 +1739,7 @@ def ollama_show(srv, h, q):
         h._j({"error": "model not found"}, 404)
         return
     meta = e.get("meta") or {}
-    lm = llm_model_meta() if "chat" in (e.get("capabilities") or []) else {}
+    _ = llm_model_meta() if "chat" in (e.get("capabilities") or []) else {}
     arch = meta.get("architecture", "")
     ctx = meta.get("context_length", 0)
     h._j({"license": "", "modelfile": "", "parameters": "", "template": "",
@@ -3268,7 +3265,6 @@ def _voice_ref_file(b, files):
 def voice_clone(srv, h, b):
     """POST /v1/voices —— 一键 克隆 声音 (参考 音频 -> 音色)."""
     import shutil
-    import voice_studio as VS
     st = _voice(srv)
     srv.touch("voice")
     src, tmpdir = _voice_ref_file(b, b.get("__files__"))

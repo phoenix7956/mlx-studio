@@ -25,7 +25,6 @@ except Exception:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import mlx_paths
 import outputs
-import time
 import wave
 
 import numpy as np
@@ -216,7 +215,8 @@ class TTSEngine:
 
     def _kokoro_ready(self):
         try:
-            import misaki  # noqa: F401
+            import importlib
+            importlib.import_module("misaki")
         except Exception:
             return False
         if not self.model_dir:

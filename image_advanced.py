@@ -15,9 +15,6 @@ guidance_scale / cond_gain / cond_weights / transparent 是 只 收 不 跑 的 
   * 变体 的 色彩 迁移: Reinhard Lab 色彩 迁移 (真 算法, 不是 叠色).
 """
 
-import io
-import base64
-
 import numpy as np
 import mlx.core as mx
 from PIL import Image
@@ -245,7 +242,8 @@ def apply_transparent(img):
 def reinhard_color_transfer(src, dst, weight=1.0):
     """Reinhard Lab 色彩 迁移: 把 src 的 色调 搬到 dst 上 (weight 0-1)."""
     try:
-        from scipy import ndimage
+        import importlib
+        importlib.import_module("scipy.ndimage")
     except Exception:
         return dst
     s = np.asarray(src.convert("RGB")).astype(np.float32) / 255.0

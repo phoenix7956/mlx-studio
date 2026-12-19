@@ -164,7 +164,6 @@ class Wan2Pipeline:
                     块 越大 越快 (少 很多 次 重叠 混合), 但 吃 内存.
         """
         import mlx_video.models.wan_2.generate as G
-        import mlx_video.models.wan_2.utils as U
 
         self.load()
 

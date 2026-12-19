@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """跑 批 完 结 -> 拉 回 本 机 + ffmpeg 按 中 54 / 英 57 顺 序 合 并. 一 次 一 件, 串 行."""
-import json, os, subprocess, sys, time, urllib.request
+import json
+import os
+import subprocess
 import shutil
 try:
     import remote_node

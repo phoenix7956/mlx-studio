@@ -29,7 +29,6 @@ import os
 import re
 import struct
 
-import mlx_paths
 
 # LM Studio 的 model.yaml 真源 目录 (下载器 顺手 写的 元数据)
 LMSTUDIO_HUB = os.path.expanduser("~/.lmstudio/hub/models")
@@ -126,7 +125,6 @@ def mlx_lm_supports(model_type):
         return _MlxSupported[mt]
     # 先 过 一 遍 映射 (model_type -> 实现 包 名)
     try:
-        import mlx_lm.models as _m
         for (mt0, arch), pkg in ARCH_REMAP.items():
             if mt0 == mt:
                 mt = pkg

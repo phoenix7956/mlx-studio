@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """debug_te_layers.py —— 逐层 比对 量化 前 后 的 文字塔 输出, 找 出 坏 在 哪 一 层."""
-import glob
 import os
 import sys
 from pathlib import Path
@@ -20,7 +19,6 @@ def rel_l2(a, b):
 
 def main():
     import mlx.core as mx
-    from mlx.utils import tree_flatten
     import engine as ENG
     from minimax_h3_mlx.text_encoder import MiniMaxH3TextEncoder
 

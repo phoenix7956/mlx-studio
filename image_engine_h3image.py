@@ -342,7 +342,6 @@ def _save_refs(references) -> list:
         return []
     import tempfile
 
-    from PIL import Image
 
     out = []
     for i, ref in enumerate(references):
