@@ -8,7 +8,8 @@
 [中文](README.md) | English
 
 **An AI creation studio that runs on your own Mac.** Images, video, music, speech and chat in
-one desktop app. Every model runs locally — nothing is uploaded.
+
+one desktop app. Models run locally by default; when a remote node or external API is enabled, task data is sent to the target you configure.
 
 Clean-room implementation. No closed-source app required. Apache-2.0 licensed, commercial use allowed.
 
