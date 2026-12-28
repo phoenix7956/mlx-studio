@@ -233,7 +233,16 @@ class Qwen3TTSEngine:
         voice    : Base 模型 无 具名 音色, 这里 只 记 不 用 (跟 闭源 一致: 忽略).
         speed    : 模型 本身 不 支持 变速 -> WSOLA 时间 伸缩 (音高 不变).
         """
-        out_path = out_path or "/tmp/mx_qwen3tts_%d.wav" % int(time.time() * 1000)
+        if not out_path:
+            # ⚠ 别 再 写 /tmp —— /out/ 只 认 「输出目录」里 的 文件 (防 目录穿越),
+            #   写 /tmp 的 结果 资料库 收 得 到、却 取 不 回 (404).
+            try:
+                import outputs
+                out_path = outputs.path_for("tts", "mx_qwen3tts", "wav")
+            except Exception:
+                import tempfile
+                out_path = os.path.join(tempfile.gettempdir(),
+                                        "mx_qwen3tts_%d.wav" % int(time.time() * 1000))
         model = self.load()
         lc = lang_code(lang)
         self.last_lang_code = lc

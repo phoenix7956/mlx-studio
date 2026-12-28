@@ -83,6 +83,19 @@ def _ace_available():
                                             "acestep-5Hz-lm-0.6B-148d8ea0225bdab342ee1ae3a354275ccd60ca80.ok")))
 
 
+def _ace_17b_available():
+    """1.7B 排曲 LM 的 那 个 引擎 —— DiT 同 0.6B 那 套, 只是 排曲 LM 换 大 的.
+
+    多 要 一 份 1.7B 排曲 LM 的 权重 (.ok 是 下载 完成 的 标记) —— 没有 就 别 装 出来.
+    """
+    try:
+        has_lm = any(f.startswith("acestep-5Hz-lm-1.7B") and f.endswith(".ok")
+                     for f in os.listdir(os.path.join(CHECKPOINTS, ".acestep-mlx")))
+    except OSError:
+        has_lm = False
+    return _ace_available() and has_lm
+
+
 def _ace_suno_available(dit="acestep-suno-e1"):
     """自训 LoRA 合并出来的权重（MLX 不支持运行时插 LoRA，只能整份换权重）。"""
     return (os.path.isfile(os.path.join(PROJECT_DIR, "checkpoints", dit, "model.safetensors"))
@@ -112,6 +125,22 @@ ENGINES = {
                         "--max-duration", str(MAX_DURATION)],
         "songs": lambda: SONGS_DIR,
         "available": _ace_available,
+    },
+    # 2026-12-17 加: 同 turbo DiT, 排曲 LM 换 1.7B (上游默认)。
+    # 10-31 那批「还行」的歌就是 1.7B 排的曲 —— 0.6B 排出来的是另一个味道。
+    "ours/ace-step-v15-turbo-mlx-17b": {
+        "id": "ours/ace-step-v15-turbo-mlx-17b",
+        "name": "ACE-Step 1.5 XL Turbo (MLX 自研) · 1.7B 排曲 LM",
+        "kind": "acestep",
+        "python": lambda: PYTHON,
+        "cwd": lambda: ENGINE_DIR,
+        "env": lambda: {"PYTHONPATH": ENGINE_DIR, "ACESTEP_PROJECT": PROJECT_DIR,
+                        "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+        "cmd": lambda: [PYTHON, "-m", "acestep_mlx.engine_service",
+                        "--project", PROJECT_DIR, "--out", SONGS_DIR, "--preset", "mini17",
+                        "--max-duration", str(MAX_DURATION)],
+        "songs": lambda: SONGS_DIR,
+        "available": _ace_17b_available,
     },
     "ours/ace-step-suno-mlx": {
         "id": "ours/ace-step-suno-mlx",
@@ -156,19 +185,46 @@ ENGINES = {
     },
 }
 
-DEFAULT_MODEL_ID = os.environ.get("MUSIC_MLX_DEFAULT", "ours/ace-step-v15-turbo-mlx")
+def _pick_default_model():
+    """默认 出歌 引擎.
+
+    2026-12-26: 默认 走 **1.7B 排曲 LM** (ours/ace-step-v15-turbo-mlx-17b).
+      实测 (本机 128G): 同一 首 52 行 的 粤语歌,
+        · 0.6B 排曲 LM —— 唱 到 129 秒 就 退化成 30 秒 循环 乱码;
+        · 1.7B 排曲 LM —— 撑 到 196 秒 才 退化, 前 半 首 全 段 干净.
+      结构 规划 更 细 => 长歌 的 稳定性 明显 更好.
+      没 装 1.7B 权重 的 机器 -> 自动 回退 到 0.6B.
+    环境变量 MUSIC_MLX_DEFAULT 仍然 最 优先.
+    """
+    want = (os.environ.get("MUSIC_MLX_DEFAULT") or "").strip()
+    if want:
+        return want
+    for mid in ("ours/ace-step-v15-turbo-mlx-17b", "ours/ace-step-v15-turbo-mlx"):
+        sp = ENGINES.get(mid)
+        try:
+            if sp and sp["available"]():
+                return mid
+        except Exception:
+            continue
+    return "ours/ace-step-v15-turbo-mlx"
+
+
+DEFAULT_MODEL_ID = _pick_default_model()
 
 # 一 首 歌 最长 多少 秒 —— 引擎 的 硬 上限.
 # 配方表 (recipe.py) 的 mini preset 已经 抬 到 480 (本机 128G M5 Max 实测 能 出),
 # 这里 只是 "环境变量 再 覆盖 一 层" —— 没 设 环境变量 时 也 是 480, 不 会 掉 回 240.
 MAX_DURATION = float(os.environ.get("ACE_MAX_DURATION", "480") or 480)
+# MiniMax Music3 自己 的 上限 是 360 秒 (模型 里 写死 的: duration must be 0..360).
+# 界面 画 到 480 再 让 引擎 悄悄 截断 -> 歌 会被 砍 一 截, 所以 这里 报 真 上限.
+MM3_MAX_DURATION = float(os.environ.get("MM3_MAX_DURATION", "360") or 360)
 
 
 def max_duration(model_id=None):
     """引擎 真 上限 (秒). 界面 滑块 要 按 这个 画 —— 别 画 到 600 再 被 引擎 截断."""
     sp = _spec(model_id)
     if sp and sp.get("kind") == "minimax":
-        return MAX_DURATION
+        return MM3_MAX_DURATION
     return MAX_DURATION
 
 # 兼容 老 代码 用 的 常量
@@ -278,6 +334,7 @@ def _idle_unload():
 
 def _reader():
     """读 引擎 的 stdout (JSON-lines), 把 事件 塞 进 队列."""
+    global _proc
     proc = _proc
     try:
         for line in proc.stdout:
@@ -323,8 +380,10 @@ def start(model_id=None, timeout=None):
         cmd = sp["cmd"]()
         _log("起 引擎:", " ".join(cmd))
         _events = queue.Queue()
+        # 引擎 的 stderr 不 再 扔 掉 —— DiT 到底 收到 什么 歌词/语言, 只能 从 这 儿 看
+        _elog = open("/tmp/ace_engine.log", "a")
         _proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                                  stderr=_elog, text=True, bufsize=1,
                                   cwd=sp["cwd"](), env=env)
         _active = sp["id"]
         t = threading.Thread(target=_reader, daemon=True)
@@ -411,7 +470,7 @@ def _compose_prompt(prompt, bpm=None, keyscale=None, language=None):
 
 def generate(prompt, lyrics="", duration=60.0, instrumental=False,
              bpm=None, keyscale=None, language=None, model_id=None, timeout=1800,
-             seed=None):
+             seed=None, steps=None):
     """出 一首歌. 返回 (路径 或 None, 说明).
 
     引擎 挂 了 / 权重 不 在 -> 返回 (None, 原因), 由 上层 决定 降级.
@@ -445,6 +504,21 @@ def generate(prompt, lyrics="", duration=60.0, instrumental=False,
     if seed is not None:
         # 固定 seed -> 同一首歌可复现（引擎侧同时播种 5Hz LM 的全局随机源）
         options["seed"] = int(seed)
+    # 步数 —— **只** MiniMax Music3 吃 (Music3 的 步数 直接 决定 出歌 快慢:
+    # 30 步 = 最 慢, 少 给 几步 就 快 一大截). ACE 那边 的 options 是 白名单,
+    # 多 传 一个 steps 键 它 会 直接 报 "unknown options" —— 所以 不能 无脑 加.
+    if steps is not None and sp.get("kind") == "minimax":
+        try:
+            options["steps"] = max(1, min(30, int(steps)))
+        except (TypeError, ValueError):
+            pass
+    # 人声 语言 —— ACE 那 条 路: 引擎 自己 猜 语言 只 认 **拉丁 功能词**,
+    #   中文/粤语 歌词 它 猜 不准 —— 猜成 普通话, 粤语 就 唱 出 「怪腔」,
+    #   听 起来 就 是 「吃词」. 这里 把 界面 选 的 语言 直接 给 它.
+    if language and sp.get("kind") == "acestep":
+        lang = str(language).strip().lower()
+        if lang and lang not in ("unknown", "auto", "follow"):
+            options["language"] = lang
     req = {"id": uuid.uuid4().hex, "cmd": "generate",
            "prompt": _compose_prompt(prompt, bpm, keyscale, language),
            "options": options}

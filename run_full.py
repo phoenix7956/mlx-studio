@@ -3,7 +3,7 @@ import fcntl
 # 内核 现在 跑 在 11251 (11250 那 条 老 plist 已经 不用 了) —— 
 # 端口 写 死 11250 的 时候, 跑批 直接 "Connection refused", 一 片 都 出 不 来.
 BASE = os.environ.get("MLX_BASE") or "http://127.0.0.1:11251"
-DONE=os.path.expanduser("~/.ours/mlx_server/done.json")
+DONE=os.path.expanduser("~/.ours/mlx_studio/done.json")
 BATCH_LOCK=os.path.expanduser("~/.ours/.mlx-batch.lock")
 
 
@@ -55,7 +55,7 @@ def get(path, timeout=7200, retries=4):
     return {"error":"超时/失败"}
 def read_params():
     import os
-    p=os.path.expanduser("~/.ours/mlx_server/batch_params.json")
+    p=os.path.expanduser("~/.ours/mlx_studio/batch_params.json")
     d={"shots":["/tmp/mv_zh_shots.txt","/tmp/mv_en_shots.txt"],"sec":5,"steps":12,"resume":True}
     if os.path.exists(p):
         try:

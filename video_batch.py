@@ -19,6 +19,7 @@
   · 整 批 共 用 一个 session —— 模型 全程 常驻, 不 每 片 重 载 (重 载 要 好 几分钟).
 """
 import base64
+import json
 import os
 import threading
 import time
@@ -29,8 +30,8 @@ _jobs = {}
 _lock = threading.Lock()
 
 
-def _decode_frame(v):
-    """首/尾帧: base64 / data URL / 本地 路径 -> base64 (给 内核 用).
+def _frame_raw(v):
+    """首/尾帧: base64 / data URL / 本地 路径 -> 原始 字节 (None = 没有).
 
     本地 路径 只 允许 落在 输出 目录 里 —— 防止 有人 让 内核 读 任意 文件.
     """
@@ -38,23 +39,111 @@ def _decode_frame(v):
         return None
     if v.startswith("data:"):
         _head, _sep, raw = v.partition(",")
-        return raw or None
+        try:
+            return base64.b64decode(raw) if raw else None
+        except Exception:
+            return None
     root = os.path.abspath(outputs.ROOT)
     if v.startswith("/"):
         p = os.path.abspath(v)
     elif "/" in v and len(v) < 4096:
         p = os.path.abspath(os.path.join(root, v))
     else:
-        return v.strip() or None
+        return None
     if not (p == root or p.startswith(root + os.sep)):
         return None
     if not os.path.isfile(p):
         return None
     try:
         with open(p, "rb") as f:
+            return f.read()
+    except Exception:
+        return None
+
+
+def _decode_frame(v):
+    """首/尾帧 -> base64 (给 内核 用)."""
+    raw = _frame_raw(v)
+    if not raw:
+        return None
+    return base64.b64encode(raw).decode("ascii")
+
+
+# ---- 任务表 落盘 ----
+# 内核 被 重启/被杀, 内存里 的 批次 就 全 丢 了 (2026-12-27 丢过 一批 10 首 里 的 8 首).
+# 现在: 提交 时 把 「提示词 + 首尾帧 文件 + 进度」 写 到 磁盘; 启动 时 读 回来,
+# 「running」 的 标 成 「interrupted」 —— 谁 干 到 哪 了 一 清 二 楚, 可以 只 重提 剩下 的.
+_JOBS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jobs")
+
+
+def _job_file(job_id):
+    return os.path.join(_JOBS_DIR, job_id + ".json")
+
+
+def _save_job(job_id, j):
+    try:
+        os.makedirs(_JOBS_DIR, exist_ok=True)
+        tmp = _job_file(job_id) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(j, f, ensure_ascii=False)
+        os.replace(tmp, _job_file(job_id))
+    except Exception:
+        pass
+
+
+def _load_jobs():
+    """启动 时 把 落盘 的 任务 读 回来 —— 正在 跑 的 标 成 「interrupted」."""
+    try:
+        names = os.listdir(_JOBS_DIR)
+    except Exception:
+        return
+    for fn in names:
+        if not fn.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(_JOBS_DIR, fn), encoding="utf-8") as f:
+                j = json.load(f)
+        except Exception:
+            continue
+        jid = j.get("id") or fn[:-5]
+        if j.get("status") == "running":
+            j["status"] = "interrupted"
+            j["note"] = "内核 重启 过 —— 这 批 中断 了; 剩下 的 可以 只 重提 剩下 那 几个"
+            _save_job(jid, j)
+        _jobs[jid] = j
+
+
+def _write_frame(job_dir, idx, tag, b64):
+    """帧 落 盘 —— 重启 后 还 能 接着 干."""
+    if not b64:
+        return None
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:
+        return None
+    ext = ".png"
+    if raw[:2] == b"\xff\xd8":
+        ext = ".jpg"
+    p = os.path.join(job_dir, "%03d_%s%s" % (idx, tag, ext))
+    try:
+        with open(p, "wb") as f:
+            f.write(raw)
+        return p
+    except Exception:
+        return None
+
+
+def _read_frame(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as f:
             return base64.b64encode(f.read()).decode("ascii")
     except Exception:
         return None
+
+
+_load_jobs()
 
 
 def pair_images(paths, mode="adjacent"):
@@ -98,15 +187,31 @@ def batch(srv, items, out_dir=None, model="h3-4bit", seconds=5, steps=8,
                                       "批次%s" % time.strftime("%m%d%H%M"))
     os.makedirs(out_dir, exist_ok=True)
     job_id = "vbatch_%d" % int(time.time() * 1000)
+    job_dir = os.path.join(_JOBS_DIR, job_id)
+    # 帧 提前 解码 + 落盘, 清单 一 并 落盘 ——
+    #   内核 万一 被 重启/被杀, 这 批 的 「提示词 + 首尾帧 + 做到 第几个」 都 还在 磁盘 上.
+    plan = []
+    try:
+        os.makedirs(job_dir, exist_ok=True)
+    except Exception:
+        pass
+    for idx, it in enumerate(items):
+        prompt = (it.get("prompt") or prompt_default or "").strip()
+        fp = _write_frame(job_dir, idx, "first", _decode_frame(it.get("first")))
+        lp = _write_frame(job_dir, idx, "last", _decode_frame(it.get("last")))
+        plan.append({"idx": idx, "prompt": prompt, "first": fp, "last": lp})
     with _lock:
         _jobs[job_id] = {"id": job_id, "status": "running", "done": 0,
                          "total": len(items), "out_dir": out_dir,
-                         "items": [], "log": [], "started": time.time()}
+                         "items": [], "log": [], "started": time.time(),
+                         "plan": plan}
+        _save_job(job_id, _jobs[job_id])
 
     def _one(it, idx):
         prompt = (it.get("prompt") or prompt_default or "").strip()
-        first = _decode_frame(it.get("first"))
-        last = _decode_frame(it.get("last"))
+        # 帧 从 落盘 的 文件 读 —— 这样 重启 后 重提 剩下 的 那几个 也 能 用
+        first = _read_frame(it.get("first")) or _decode_frame(it.get("first"))
+        last = _read_frame(it.get("last")) or _decode_frame(it.get("last"))
         if not prompt:
             return {"idx": idx, "ok": False, "error": "没 提示词"}
         if not first:
@@ -138,12 +243,13 @@ def batch(srv, items, out_dir=None, model="h3-4bit", seconds=5, steps=8,
                 sid = srv.open_session("video")
             except Exception:
                 sid = None
-            for i, it in enumerate(items):
+            for i, it in enumerate(plan):
                 with _lock:
                     j = _jobs.get(job_id)
                     if j:
-                        j["log"].append("▶ %d/%d %s" % (i + 1, len(items),
+                        j["log"].append("▶ %d/%d %s" % (i + 1, len(plan),
                                                        (it.get("prompt") or "")[:40]))
+                        _save_job(job_id, j)
                 try:
                     res = _one(it, i)
                 except Exception as e:
@@ -157,8 +263,9 @@ def batch(srv, items, out_dir=None, model="h3-4bit", seconds=5, steps=8,
                             j["log"].append("✅ %d/%d (%s 秒)" % (i + 1, len(items),
                                                                res.get("sec")))
                         else:
-                            j["log"].append("❌ %d/%d %s" % (i + 1, len(items),
+                            j["log"].append("❌ %d/%d %s" % (i + 1, len(plan),
                                                                res.get("error")))
+                        _save_job(job_id, j)
             if sid:
                 try:
                     # 只 关 会话, 不 卸 引擎 —— 下一 批 不用 重 载 25G (置闲 30min 后 自动 卸)
@@ -176,6 +283,7 @@ def batch(srv, items, out_dir=None, model="h3-4bit", seconds=5, steps=8,
                 if j:
                     j["status"] = "succeeded" if j["done"] == j["total"] else "failed"
                     j["ended"] = time.time()
+                    _save_job(job_id, j)
 
     threading.Thread(target=_run, daemon=True).start()
     return {"ok": True, "job_id": job_id, "total": len(items), "out_dir": out_dir}

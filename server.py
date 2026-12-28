@@ -1,8 +1,8 @@
-"""我们 自己 的 mlx_server — 彻底 不 依 靠 闭源 MLX-Serve / ComfyUI.
+"""我们 自己 的 mlx_studio — 彻底 不 依 靠 闭源 MLX-Serve / ComfyUI.
 第二台机 (远端 节点) 出 视 频/图; 本 机 出 歌/专辑 图/主控.
 模 型 不 驻 留: 置 闲 30min 自 动 卸 或 手 动 /unload; 批 量 跑 批 不 逐 段 卸.
 内 存 守 门: 可 用 <15G 拒 绝 起 视 频. 出 片 排 他 (一 次 一 片, 串 行).
-/v1/* = 壳 兼 容 层 (MLX-Serve Studio 壳 直 接 调 这 组 端 点), 打 我 们 自 己 的 内 核."""
+/v1/* = 壳 兼 容 层 (MLX Studio 壳 直 接 调 这 组 端 点), 打 我 们 自 己 的 内 核."""
 import os, sys, time, json, threading, argparse, subprocess, queue, re
 import hashlib, base64
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -498,7 +498,7 @@ class Srv:
         # macOS 的 坑: 内核 是 launchd 起的 (没有 GUI 会话), 它 去 枚举 ~/Documents
         # 会被 系统 卡 住 (opendir 阻塞 —— 没 权限 时 等 一个 永远 不来 的 授权),
         # 表现 就是 「点 资料库 → 整个 界面 卡死」. 所以:
-        #   · 索引 落 在 ~/.ours/mlx_server/library.json —— 读 写 都 不碰 ~/Documents
+        #   · 索引 落 在 ~/.ours/mlx_studio/library.json —— 读 写 都 不碰 ~/Documents
         #   · 磁盘 扫描 放 后台 线程, 带 超时; 卡 住 就 放弃, 绝不 拖 死 请求
         self._lib_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),"library.json")
         self._lib_disk=[]; self._lib_scan_state="idle"   # idle / running / done / blocked
@@ -1087,10 +1087,10 @@ class Srv:
             s=self.sessions.pop(sid,None)
         if s:
             if unload:
-                self.unload(s["kind"]); print(f"[mlx_server] session {sid} 关, 卸 {s['kind']}",file=sys.stderr,flush=True)
+                self.unload(s["kind"]); print(f"[mlx_studio] session {sid} 关, 卸 {s['kind']}",file=sys.stderr,flush=True)
             else:
                 self.touch(s["kind"])
-                print(f"[mlx_server] session {sid} 关 (引擎 留 着, 置闲 {getattr(self,'idle_evict_secs',IDLE_S)}s 后 自动 卸)",file=sys.stderr,flush=True)
+                print(f"[mlx_studio] session {sid} 关 (引擎 留 着, 置闲 {getattr(self,'idle_evict_secs',IDLE_S)}s 后 自动 卸)",file=sys.stderr,flush=True)
         return s is not None
     def session_active(self, sid):
         with self.session_lock:
@@ -1416,7 +1416,7 @@ class Srv:
                 time.sleep(0.5)
                 if self._lib_scan_state!="root": return
             self._lib_scan_state="blocked"
-            print("[mlx_server] 产物 根目录 枚举 被 系统 卡 住 —— 资料库 只 用 分类 子目录",
+            print("[mlx_studio] 产物 根目录 枚举 被 系统 卡 住 —— 资料库 只 用 分类 子目录",
                   file=sys.stderr,flush=True)
         threading.Thread(target=_watch,daemon=True).start()
     def _merge_into_index(self, items):
@@ -1575,10 +1575,10 @@ class Srv:
         if not _ace_running():
             try:
                 if not _ace_start():
-                    print("[mlx_server] 出歌 服务 自 愈 失败 (ACE-Step 没 起 来)",
+                    print("[mlx_studio] 出歌 服务 自 愈 失败 (ACE-Step 没 起 来)",
                           file=sys.stderr,flush=True)
             except Exception as ex:
-                print("[mlx_server] 出歌 服务 自 愈 异常: %s"%ex,file=sys.stderr,flush=True)
+                print("[mlx_studio] 出歌 服务 自 愈 异常: %s"%ex,file=sys.stderr,flush=True)
         # 出歌 引擎 要 登记 进 引擎 表 —— 不 登记 的 话, 「闲置 30 分钟 自动 卸载」 管 不 到
         # ACE-Step 进程, 它 会 一直 占 着 ~23G 显存 (用户 直接 出歌, 没 点「加载」时 就 是 这 条 路).
         try:
@@ -1685,16 +1685,16 @@ class Srv:
                     try:
                         import music_workbench as MW
                         if MW.stop_our_mlx():
-                            print("[mlx_server] 置 闲: 我们 的 MLX 出歌 引擎 已 停, 内存 释放",
+                            print("[mlx_studio] 置 闲: 我们 的 MLX 出歌 引擎 已 停, 内存 释放",
                                   file=sys.stderr,flush=True)
                     except Exception: pass
                     try:
                         if _ace_stop():
-                            print("[mlx_server] 置 闲: 出歌 服务 (ACE-Step) 已 停, 显存 释放",
+                            print("[mlx_studio] 置 闲: 出歌 服务 (ACE-Step) 已 停, 显存 释放",
                                   file=sys.stderr,flush=True)
                     except Exception: pass
                 _lim_txt = ("%dmin"%(lim//60)) if lim>=60 else ("%ds"%lim)
-                print(f"[mlx_server] {_lim_txt} 置 闲, 自 动 卸 {k}",file=sys.stderr,flush=True)
+                print(f"[mlx_studio] {_lim_txt} 置 闲, 自 动 卸 {k}",file=sys.stderr,flush=True)
         _flush()
     def _sessions_snapshot(self):
         with self.session_lock:
@@ -1955,15 +1955,17 @@ class H(BaseHTTPRequestHandler):
             return
         if p.startswith("/out/"):
             name=unquote(p[5:])   # 子目录 名 是 中文 (音频/…), 要 解码
-            if ".." in name:
+            # 路径 校验 —— 只能 取 「输出目录」里 的 文件.
+            #   ⚠ 之前 这里 只 挡 了 "..", 绝对路径 能 逃逸: 请求 "/out//etc/passwd" 时
+            #     name = "/etc/passwd", 下面 的 os.path.join(here,"out",name) 遇到 绝对路径
+            #     会 **丢掉 前面 的 段** -> 直接 读到 /etc/passwd (任意 文件 读取).
+            #   现在 只 认 输出目录 (outputs.ROOT) 里 的 文件, 其余 一律 404.
+            if ".." in name or "\x00" in name:
                 self._j({"error":{"message":"bad path","type":"invalid_request","code":400}},400); return
-            # 统一 输出 目录 (~/Documents/MLX Studio 输出/<类型>/<文件>)
+            # 统一 输出 目录 (~/Documents/MLX Studio 输出/<类型>/<文件>) ——
+            # abs_from_rel 内部 会 lstrip("/") + 校验 前缀, 绝对路径 出不去.
             path=outputs.abs_from_rel(name)
             if not path or not os.path.isfile(path):
-                path=os.path.join("/tmp",os.path.basename(name))
-            if not os.path.isfile(path):
-                path=os.path.join(os.path.dirname(os.path.abspath(__file__)),"out",name)
-            if not os.path.isfile(path):
                 self._j({"error":{"message":"not found","type":"invalid_request","code":404}},404); return
             self._serve_file(path)
             return
@@ -2023,7 +2025,7 @@ class H(BaseHTTPRequestHandler):
             self._j({"memory":{"active_bytes":int((self.srv.rss_gib() or 0)*1073741824),"total_bytes":96*1073741824}})
         elif p=="/launch":
             agent=q.get("agent",["codex"])[0]
-            self._j({"agent":agent,"script":f"# launch {agent} against our mlx-server"})
+            self._j({"agent":agent,"script":f"# launch {agent} against our mlx-studio"})
         # ===== /v1/* 壳 兼 容 层 (MLX-Serve 前 端 调 这 些, 打 我 们 内 核) =====
         elif p=="/v1/models":
             # 照 抄 闭 源 MLX-Serve /v1/models: capabilities 是 逗 号 串, 按 能 力 细 分
@@ -2045,6 +2047,8 @@ class H(BaseHTTPRequestHandler):
                     "state":"ready" if it.get("present") else "absent",
                     "loaded":(it.get("loaded_hint") if it.get("cap")=="music"
                               else (it.get("cap") in self.srv.engines)),
+                    "group":it.get("group"),      # 同一 家族 的 变体 (下拉 里 用 optgroup 分 组)
+                    "variant":it.get("variant"),  # 家族 里 的 那个 变体 (显示 用)
                     "size":it.get("size",""),
                     "bytes_on_disk":it.get("bytes",0),
                     "context_length":it.get("ctx")} for it in m["models"]]
@@ -2309,6 +2313,15 @@ class H(BaseHTTPRequestHandler):
         for _k in _kinds: self.srv._begin_use(_k)
         try:
             self._do_POST()
+        except Exception as e:
+            # 老 路由 里 有 些 没 兜 住 的 异常 (非法 时长、模型 目录 不存在 …) ——
+            # 之前 直接 把 连接 断 掉, 客户端 只 收到 空 响应, 连 出 什么 错 都 不知道.
+            # 现在 统一 回 一个 JSON 错误.
+            import traceback; traceback.print_exc()
+            try:
+                self._j({"error":{"message":str(e),"type":"server_error","code":500}},500)
+            except Exception:
+                pass
         finally:
             for _k in _kinds: self.srv._end_use(_k)
     def _do_POST(self):
@@ -2346,7 +2359,8 @@ class H(BaseHTTPRequestHandler):
             r=self.srv.mlx.call(MW.generate,b)
             if not r.get("ok"):
                 self._j({"error":{"message":r.get("error") or "出歌 失败",
-                                   "type":"server_error","code":500}},500); return
+                                   "type":"invalid_request" if r.get("code")==400 else "server_error",
+                                   "code":r.get("code") or 500}},r.get("code") or 500); return
             # 产物 记 进 资料库, 跟 别的 引擎 一致
             try:
                 self.srv.record_library("audio", r.get("path"),
@@ -2360,15 +2374,23 @@ class H(BaseHTTPRequestHandler):
                     self.srv.gen_bytes+=os.path.getsize(r.get("path") or "")
                 except OSError:
                     pass
-            self._j(self._fix_urls({
-                "ok": True, "engine": r.get("engine"), "sec": r.get("sec"),
-                "title": r.get("title"), "duration": r.get("duration"),
-                "duration_auto": bool(r.get("duration_auto")),
-                "duration_reason": r.get("duration_reason") or "",
-                "data": [{"url": self._out_url(r.get("path")),
-                          "b64_json": _b64_file(r.get("path")),
-                          "duration": r.get("duration")}],
-            }))
+            # 出歌 / 出图 / 出片 统一 的 返回 形状 (gen_contract.py)
+            import gen_contract as GC
+            _data=[{"url": self._out_url(r.get("path")),
+                    "b64_json": _b64_file(r.get("path")),
+                    "duration": r.get("duration")}]
+            _ap=GC.common(b); _ap.update(GC.modality_params("music", b))
+            if r.get("lyrics_sent"):
+                _ap["lyrics_sent"] = r.get("lyrics_sent")     # 引擎 真正 收到 的 歌词 (粤语 = 粤拼)
+            self._j(self._fix_urls(GC.envelope(
+                "music", engine=r.get("engine"), model=r.get("model") or "",
+                sec=r.get("sec"), data=_data, applied=_ap,
+                title=r.get("title"), duration=r.get("duration"),
+                duration_auto=bool(r.get("duration_auto")),
+                duration_reason=r.get("duration_reason") or "",
+                vocal_plan=r.get("vocal_plan") or "",
+                yue_romanized=bool(r.get("yue_romanized")),
+                lyric_language=r.get("lyric_language") or "")))
             return
         elif p=="/v1/music/batch":
             # 批量 出歌 —— 后台 跑
@@ -2413,6 +2435,19 @@ class H(BaseHTTPRequestHandler):
             # 统一 输出 目录 —— 视频 / 图片 / 音频 / 语音 / 3D 都 落 这里.
             b=self._body_json() if self.command=="POST" else {}
             root=outputs.ensure_root()
+            if (b.get("action") or "")=="reveal":
+                # 在 访达 里 定位 某个 产物 —— 前端 一直 发 这个 action, 但 后端 之前 没 实现,
+                #   于是 静默 回 200 + 目录统计, 前端 误报 「已 在 访达中显示」.
+                rel=str(b.get("path") or "").strip()
+                pth=outputs.abs_from_rel(rel)
+                if not pth or not os.path.isfile(pth):
+                    self._j({"ok":False,"error":"产物 找 不 到: %s"%rel},404); return
+                try:
+                    import subprocess
+                    subprocess.run(["/usr/bin/open","-R",pth], timeout=20, check=True)
+                    self._j({"ok":True,"path":pth}); return
+                except Exception as e:
+                    self._j({"ok":False,"error":str(e)},500); return
             if (b.get("action") or "")=="open":
                 try:
                     import subprocess
@@ -2441,6 +2476,17 @@ class H(BaseHTTPRequestHandler):
             r=MW.reveal(b.get("path"))
             self._j(r, 200 if r.get("ok") else 400)
             return
+        elif p=="/v1/music/romanize":
+            # 歌词 汉字 -> 粤拼 (Jyutping) —— 出歌 前 让 用户 看 一眼 转换 结果.
+            #   ACE 的 LM 只 认 罗马拼音, 喂 汉字 会 被 它 转成 普通话拼音.
+            b=self._body_json()
+            try:
+                import yue_romanize as YR
+                r=YR.preview(b.get("lyrics") or "")
+            except Exception as e:
+                r={"ok": False, "error": str(e), "lyrics": b.get("lyrics") or ""}
+            self._j(r, 200 if r.get("ok") else 400)
+            return
         elif p=="/v1/audio/speech":
             b=self._body_json()
             self._run_speech_v1(b); return
@@ -2460,7 +2506,11 @@ class H(BaseHTTPRequestHandler):
             b=self._body_json()
             mid=b.get("model","")
             cap=b.get("capability","")
-            kind=_engine_kind_for_model(self.srv, mid, cap)
+            # 明确 指定 引擎 (配音 工作台 用): 同一个 模型 id 可能 被 不同 的 引擎 管
+            # (qwen3-tts-base: 神经 TTS 引擎 vs 配音 工作台 的 voice studio) ——
+            # 让 页面 自己 说 清 楚 要 装 谁.
+            _force=str(b.get("engine","") or "")
+            kind=_force or _engine_kind_for_model(self.srv, mid, cap)
             # 权重 不 在 本机 的 模型 —— 明确 报错, 别 悄悄 加载 别的 模型.
             # (老 行为 会 回 {"loaded":true,"model":"qwen3-4b"}, 用户 以为 装 上 了 gemma3-12b,
             #  其实 挂 的 还是 默认 那个 —— 这 就是 「加载 模型 上 不去」 的 根因.)
@@ -2541,10 +2591,37 @@ class H(BaseHTTPRequestHandler):
             b=self._body_json()
             mid=b.get("model","")
             cap=b.get("capability","")
+            # 「只 卸 这 一个」—— 模型页 的 每 行 「卸载」 按钮 用 它:
+            # 请求 的 模型 必须 就是 现在 装 着 的 那 个, 否则 **不 碰** 任何 引擎.
+            # (不 带 这 个 标志 时, 引擎 key 会 退化成 「按 能力 找」—— 那 是 项目 页 的 语义:
+            #  「把这个 能力 占 的 显存 放掉」, 不管 它 装 的 是 哪一个 模型.)
+            only_loaded=bool(b.get("only_loaded"))
+            # 明确 指定 引擎 (配音 工作台 用): 同一个 模型 可能 被 不同 的 引擎 管,
+            # 让 页面 自己 说 清 楚 要 卸 谁.
+            _force=str(b.get("engine","") or "")
             # 引擎 key 不能 只 看 能力 —— 神经 TTS (qwen3-tts-base) 和 Kokoro (ours/tts)
             # 都 是 cap=tts, 但 是 两个 引擎 (tts_neural / tts). 照 能力 卸 会 卸错:
             # 点 「卸载 qwen3-tts-base」 结果 把 Kokoro 卸 了, 神经 的 还 占 着 显存.
-            kind=_engine_kind_for_model(self.srv, mid, cap)
+            kind=_force or _engine_kind_for_model(self.srv, mid, cap)
+            if only_loaded:
+                _ids=_loaded_model_ids(self.srv, kind)
+                if not any(api_full.model_id_matches(mid, lid) for lid in _ids):
+                    # 同一个 模型 可能 被 不同 的 引擎 管 (qwen3-tts-base: 神经 TTS 引擎
+                    # vs 配音 工作台 的 voice studio) —— 找 一 圈, 看 谁 装 着 它.
+                    for _k in list((getattr(self.srv,"engines",None) or {}).keys()):
+                        if _k==kind: continue
+                        _ids2=_loaded_model_ids(self.srv, _k)
+                        if any(api_full.model_id_matches(mid, lid) for lid in _ids2):
+                            kind=_k; _ids=_ids2; break
+                    else:
+                        _cur="、".join(sorted(_ids)) if _ids else "没 装 着 任何 模型"
+                        self._j({"unloaded":False,"model":mid,"capability":kind,"engine":kind,
+                                 "note":"「%s」现在 没 在 显存 里 (装 着 的 是: %s) —— 不用 卸."
+                                       %(mid,_cur)})
+                        return
+            if not mid:
+                self._j({"unloaded":False,"model":"","note":"没 选 模型 —— 先 选 一个 再 卸."})
+                return
             if kind=="music":
                 # 出歌 卸载: MLX 那 份 权重 放 掉; ACE-Step :7861 是 独立 服务,
                 # 一 并 停 掉 (它 常驻 ~23G 显存).
@@ -2558,8 +2635,31 @@ class H(BaseHTTPRequestHandler):
                          "note":note + ("\n已 停 出歌 服务 (ACE-Step), 释放 它 占 的 ~23G 显存"
                                         if stopped else "")})
             elif kind:
-                self.srv.unload(kind)
-                self._j({"unloaded":True,"model":mid,"capability":kind,"engine":kind})
+                _eng=(getattr(self.srv,"engines",None) or {}).get(kind)
+                if _eng is None:
+                    self._j({"unloaded":False,"model":mid,"capability":kind,"engine":kind,
+                             "note":"现在 没 装 着 「%s」 的 引擎 —— 没 东西 可 卸."%mid})
+                    return
+                # 引擎 对象 在, 但 权重 可能 还 没 装 (配音 工作台 的 voice studio 就 是
+                # 这样: 先 登记 引擎, 后 装 权重) —— 这种情况 别 假报 卸载 成功.
+                _has=True
+                try:
+                    _fn=getattr(_eng,"state",None)
+                    _s=_fn() if callable(_fn) else None
+                    if isinstance(_s,dict) and "loaded" in _s: _has=bool(_s["loaded"])
+                except Exception:
+                    _has=True
+                if not _has:
+                    self._j({"unloaded":False,"model":mid,"capability":kind,"engine":kind,
+                             "note":"「%s」的 权重 没 装 (引擎 在, 但 没 东西 占 显存) —— 不用 卸."%mid})
+                    return
+                _actual=(_eng.get("model_id") if isinstance(_eng,dict) else getattr(_eng,"model_id",None))
+                if not self.srv.unload(kind):
+                    self._j({"unloaded":False,"model":mid,"capability":kind,"engine":kind,
+                             "note":"这个 引擎 现在 有 活 在 跑 —— 干 不 了 它, 等 干完 再 卸."})
+                    return
+                self._j({"unloaded":True,"model":_actual or mid,"requested":mid,
+                         "capability":kind,"engine":kind})
             else:
                 self._j({"unloaded":False,"model":mid,"note":"unknown model id"})
         elif p=="/v1/unload-all":
@@ -2700,7 +2800,12 @@ class H(BaseHTTPRequestHandler):
             self.srv.gen_count+=1
             self.srv.gen_bytes+=os.path.getsize(out) if os.path.exists(out) else 0
         b64=base64.b64encode(open(out,"rb").read()).decode() if os.path.exists(out) else ""
-        self._j({"data":[{"b64_json":b64,"url":f"file://{out}"}],"sec":sec})
+        # 出歌 / 出图 / 出片 统一 的 返回 形状 (gen_contract.py)
+        import gen_contract as GC
+        _ap=GC.common(b); _ap.update(GC.modality_params("image", b))
+        _eng=getattr(self.srv.engines.get("image") or {}, "model_id", "")
+        self._j(GC.envelope("image", engine=_eng, model=(mid or ""), sec=sec,
+                            data=[{"b64_json":b64,"url":f"file://{out}"}], applied=_ap))
     def _run_music_v1(self,b):
         # 照 抄 闭 源 MLX-Serve: prompt(风 格/曲 风 描 述) 必 填, 缺 了 报 同 款 措 辞
         prompt=(b.get("prompt") or "").strip()
@@ -2769,6 +2874,25 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
         self.srv.touch("video")
+        # 出歌 / 出图 / 出片 统一 的 返回 形状 (gen_contract.py)
+        if out and "url" in out:
+            import gen_contract as GC
+            _ap=GC.common(b); _ap.update(GC.modality_params("video", b))
+            _u=out.get("url") or ""
+            _p=_u.split("file://")[-1] if _u else ""
+            _b64=""
+            if _p and os.path.isfile(_p):
+                try:
+                    import base64 as _b64m
+                    _b64=_b64m.b64encode(open(_p,"rb").read()).decode()
+                except Exception:
+                    _b64=""
+            _env=GC.envelope("video", engine=out.get("engine") or "", model=(mid or ""),
+                             sec=out.get("sec"), data=[{"url":_u,"b64_json":_b64 or None}],
+                             applied=_ap)
+            for _k,_v in out.items():      # 保留 引擎 自己 的 字段 (sound 等)
+                if _k not in _env: _env[_k]=_v
+            out=_env
         self._j(out if out else {"error":"无 结 果"}, 200 if (out and "url" in out) else 504)
     def _run_chat_v1(self,b):
         msgs=b.get("messages",[])
@@ -2920,12 +3044,55 @@ def _engine_kind_for_model(srv, mid, cap=""):
         if m.get("id")==mid: cat_cap=m.get("cap",""); break
     cap_map={"chat":"llm","streaming":"llm","vision":"llm","image":"image",
              "audio":"tts","music":"music","video":"video","embeddings":"embeddings",
-             "sound":"sound","3d":"3d","decisions":"decisions","transcription":"stt"}
+             "sound":"sound","3d":"3d","decisions":"decisions","transcription":"stt",
+             # 配音 (voice) 走 配音 工作台 的 voice studio 引擎 —— 别 落到 llm 去
+             # (照 旧 映射 会 把 「卸 配音」 变成 「卸 对话 模型」).
+             "voice":"voice"}
     kind=cat_cap or cap_map.get(cap,"llm")
     if kind=="tts":
         # 神经 TTS (Qwen3-TTS) 与 Kokoro 都 是 cap=tts, 但是 两个 引擎
         kind="tts_neural" if _is_neural_tts_id(mid) else "tts"
     return kind
+
+def _loaded_model_ids(srv, kind):
+    """某个 引擎 (kind) 现在 真正 装 着 的 模型 id 集合.
+
+    「装 着」 有 两 层:
+      1) srv.engines 里 登记 的 引擎 对象 / dict —— 它 自带 model_id
+      2) 出歌 (music): 自研 MLX 引擎 会 自动 起/停, 状态 要 去 问 music_workbench;
+         ACE-Step :7861 是 独立 服务, 它 的 model_id 叫 "ace-step"
+    """
+    out=set()
+    try:
+        e=(getattr(srv,"engines",None) or {}).get(kind)
+    except Exception:
+        e=None
+    if isinstance(e,dict):
+        m=e.get("model_id")
+        if m: out.add(str(m))
+    elif e is not None:
+        m=getattr(e,"model_id",None)
+        if not m:
+            try:
+                _fn=getattr(e,"state",None)
+                _s=_fn() if callable(_fn) else None
+                if isinstance(_s,dict): m=_s.get("engine")
+            except Exception:
+                m=None
+        if m: out.add(str(m))
+    if kind=="music":
+        try:
+            import music_workbench as _MW
+            _st=_MW.our_mlx_status()
+            if _st.get("running") and _st.get("model"):
+                out.add(str(_st["model"]))
+        except Exception:
+            pass
+        try:
+            if _ace_running(): out.add("ace-step")
+        except Exception:
+            pass
+    return out
 
 def _model_roots(srv):
     """允许 删除/管理 的 模型 根目录 (realpath)."""
@@ -3020,11 +3187,11 @@ def _model_dir(it, local=None):
 def _catalog_items():
     """读 内核 自带 的 catalog (手写 的 那 部分 —— 特殊 引擎 / 元数据)."""
     import json
-    # 目录: 先 找 内核 自带 的 catalog, 再 回退 到 共享 的 ~/.ours/mlx_server/
+    # 目录: 先 找 内核 自带 的 catalog, 再 回退 到 共享 的 ~/.ours/mlx_studio/
     here=os.path.dirname(os.path.abspath(__file__))
     _sd=_share_dir()
     cands=[os.path.join(here,"model_catalog.json"),
-           os.path.expanduser("~/.ours/mlx_server/model_catalog.json")]
+           os.path.expanduser("~/.ours/mlx_studio/model_catalog.json")]
     if _sd: cands.append(os.path.join(_sd,"model_catalog.json"))
     base=[]
     for cat in cands:
@@ -3120,7 +3287,7 @@ def _resolve_pull_name(pull):
     """短名 (gemma3:12b) -> 'org/repo' —— 问 mlx-serve 自己 的 别名 表 (它 带 缓存)."""
     if not pull: return ""
     if "/" in pull: return pull
-    cache=os.path.expanduser("~/.ours/mlx_server/pull_map.json")
+    cache=os.path.expanduser("~/.ours/mlx_studio/pull_map.json")
     try:
         m=json.load(open(cache))
         if pull in m: return m[pull]
@@ -3361,9 +3528,43 @@ def _link_after_pull(repo, local):
     except Exception as e:
         print(f"[download] 软链 失败 {e}",file=sys.stderr,flush=True)
 
+def _load_env_sh():
+    """内核 自己 读 env.sh —— 不管 谁 起 的 它 (launchd / App / 手动), 环境 都 一 样.
+
+    之前 只 靠 调用方 给 环境:
+      · launchd 的 plist 会 source env.sh  → 对的
+      · App 自己 起 内核 时 给 的 是 run_local_dev.sh 里 那 套 **猜出来** 的 路径 → 常常 是 旧 的
+      · 手动 起 的话 就 继承 你 当时 的 shell → 更 随机
+    于是 「谁 起的 内核」 决定 了 内核 的 行为 —— 同一个 程序, 两 套 路径, 两 种 结果.
+    现在 env.sh 是 唯一 真源: 谁 起 都 先 读 它 (MLX_NODE_ROLE 除外, 那 个 由 调用方 定).
+    """
+    if os.environ.get("MLX_STUDIO_HOME"):
+        return
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "env.sh")
+    if not os.path.isfile(p):
+        return
+    try:
+        out = subprocess.run(["/bin/bash", "-c", 'set -a; . "$1"; env', "bash", p],
+                             capture_output=True, text=True, timeout=30).stdout
+        n = 0
+        for line in out.splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k in ("MLX_NODE_ROLE", "PWD", "OLDPWD", "SHLVL", "_"):
+                continue
+            os.environ[k] = v
+            n += 1
+        if n:
+            print("[mlx_studio] 已 读 env.sh (%d 项)" % n, file=sys.stderr, flush=True)
+    except Exception as e:
+        print("[mlx_studio] 读 env.sh 失败: %s" % e, file=sys.stderr, flush=True)
+
+
 def main():
+    _load_env_sh()
     # 服务 参数 面: 照 抄 闭源 mlx-serve 的 flag 表 (MECHANICS §13), 我们 内核 只 认 真正 用得 上 的
-    ap=argparse.ArgumentParser(prog="mlx-server",description="我们自研 MLX 推理内核 (mlx-serve 接口兼容)")
+    ap=argparse.ArgumentParser(prog="mlx-studio",description="我们自研 MLX 推理内核 (MLX Studio)")
     ap.add_argument("--port",type=int,default=11234,help="监听端口 (原版 默认 11234)")
     ap.add_argument("--host",default="127.0.0.1",help="监听地址 (原版 默认 0.0.0.0)")
     ap.add_argument("--model-dir",action="append",default=[],
@@ -3386,7 +3587,7 @@ def main():
     ap.add_argument("--log-level",default="info",help="日志 级别")
     a=ap.parse_args()
     if a.os_reserve_gib<0 or a.os_reserve_gib>64:
-        print("[mlx_server] --os-reserve-gib 越界 (要 0..64), 忽略",file=sys.stderr,flush=True)
+        print("[mlx_studio] --os-reserve-gib 越界 (要 0..64), 忽略",file=sys.stderr,flush=True)
         a.os_reserve_gib=4
     if a.wired_margin_gib<2 or a.wired_margin_gib>32:
         a.wired_margin_gib=8
@@ -3416,11 +3617,11 @@ def main():
         import mlx_mem
         mlx_mem.apply_limits()
     except Exception as _e:
-        print("[mlx_server] 内存 上限 没 设 上: %r" % (_e,), file=sys.stderr, flush=True)
+        print("[mlx_studio] 内存 上限 没 设 上: %r" % (_e,), file=sys.stderr, flush=True)
     # 资料库: 后台 扫 一次 产物 目录 (补 回 重启 前 生成 的 卡片) —— 不 阻塞 启动
     try: srv.start_library_scan()
     except Exception: pass
-    print(f"[mlx_server] 自 研 多 模 态 服 务 {a.host}:{a.port} "
+    print(f"[mlx_studio] 自 研 多 模 态 服 务 {a.host}:{a.port} "
           f"(视 频 排 他 + 置 闲 {a.idle_evict_secs}s 自动 卸 / 可 用 <{MIN_FREE_GIB}G 拒 视 频 / "
           f"os-reserve {a.os_reserve_gib}G)",file=sys.stderr,flush=True)
     # ThreadingHTTPServer: LLM 加 载 2min+ 时 不 会 堵 住 /health 等 其 它 请 求
@@ -3443,7 +3644,7 @@ def main():
         except OSError as _e:
             if getattr(_e, "errno", None) != _errno.EADDRINUSE or time.time() - _t0 > 30:
                 raise
-            print("[mlx_server] 端口 %d 还 被 旧 进程 占着, 重试 …" % a.port,
+            print("[mlx_studio] 端口 %d 还 被 旧 进程 占着, 重试 …" % a.port,
                   file=sys.stderr, flush=True)
             time.sleep(1)
 def _music_duration_route(H, b):
@@ -3451,10 +3652,32 @@ def _music_duration_route(H, b):
     try:
         import music_duration as MD
         import music_mlx
-        mx = float(music_mlx.max_duration())
+        # 上限 看 界面 选 的 那个 引擎 (Music3 只 到 360 秒, ACE 到 480).
+        mx = float(music_mlx.max_duration(b.get("model") or None))
         lyrics = b.get("lyrics") or ""
+        # 段落 标签 先 规范化 —— 必须 和 出歌 那 条 路 **完全一致**:
+        #   原始 标签 ("[Verse1｜男声 粤语]") 估算器 认 不出, 会 把 整行 当 歌词;
+        #   规范化 后 ("[Verse 1]") 才 算 段落 -> 预估 和 实际 渲染 的 段数/行数/时长 才对得上.
+        try:
+            import music_workbench as MW
+            lyrics = MW.parse_lyric_tags(lyrics)[0]
+        except Exception:
+            pass
         inst = bool(b.get("instrumental"))
-        sec, info = MD.estimate(lyrics, instrumental=inst, max_s=mx)
+        # 速度: 框里 填 的 > 提示词 里 写 的 > 默认 (慢歌 安全)
+        bpm = b.get("bpm")
+        bpm_src = "你 填 的"
+        if not bpm:
+            bpm = MD.bpm_from_prompt(b.get("prompt") or "")
+            bpm_src = "提示词 里 的"
+        if not bpm:
+            bpm_src = "默认"
+        sec, info = MD.estimate(lyrics, instrumental=inst, max_s=mx,
+                                # 默认 **不** 自动 补 结构 —— 必须 和 出歌 那 条 路 一致,
+                                # 否则 预估 会 偷偷 插 [Intro]/[Instrumental], 数字 跟 实际 对 不上.
+                                structure=b.get("structure", False) is not False,
+                                structure_seconds=b.get("structure_seconds"),
+                                bpm=bpm, bpm_source=bpm_src)
         H._j({"seconds": sec, "reason": MD.explain(info), "max": mx, "detail": info})
     except Exception as e:
         H._j({"error": {"message": str(e), "type": "server_error"}}, 500)

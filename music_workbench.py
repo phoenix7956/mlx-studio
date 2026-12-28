@@ -20,6 +20,7 @@ MLX Studio, 服务端 提供 三 组 端点, 前端 一 个 「音乐」 页 全
 """
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -31,6 +32,220 @@ import urllib.request
 import outputs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# ===== 人声 (男声 / 女声 / 对唱 …) 和 人声 语言 =====
+#   两个 引擎 的 情况 不 一样:
+#     · MiniMax Music3 —— 只 看 「提示词」 一 条 文字, **没有** 单独 的 人声 参数
+#     · ACE-Step       —— 有 vocal_language 参数, 但 **没有** 性别 参数
+#   所以 人声 描述 统一 写进 提示词 (两边 都 认), 语言 另外 照样 传给 ACE.
+VOCAL_DESCRIPTORS = {
+    "female": "female vocal",
+    "male": "male vocal",
+    # 对唱 —— 有 哪 几 个 人 在 唱, 引擎 写 的 描述 不 一样:
+    "duet": "male and female duet vocals",        # 默认: 男 + 女
+    "duet_mf": "male and female duet vocals",
+    "duet_ff": "two female voices singing in unison",
+    "duet_mm": "two male voices singing in unison",
+    "child": "childlike vocal",
+    "choir": "choir vocals",
+}
+LANG_DESCRIPTORS = {
+    "zh": "Mandarin vocals", "yue": "Cantonese vocals", "en": "English vocals",
+    "ja": "Japanese vocals", "ko": "Korean vocals", "es": "Spanish vocals",
+    "fr": "French vocals", "de": "German vocals", "it": "Italian vocals",
+    "pt": "Portuguese vocals", "ru": "Russian vocals", "ar": "Arabic vocals",
+    "hi": "Hindi vocals", "th": "Thai vocals", "vi": "Vietnamese vocals",
+    "tr": "Turkish vocals", "pl": "Polish vocals", "nl": "Dutch vocals",
+    "sv": "Swedish vocals", "id": "Indonesian vocals",
+}
+
+
+def vocal_prompt_bits(vocal_type=None, vocal_language=None):
+    """人声 类型 + 人声 语言 -> 提示词 里 要 补 的 那 几句 (没有 就 返回 空)."""
+    bits = []
+    t = (vocal_type or "").strip().lower()
+    if t in VOCAL_DESCRIPTORS:
+        bits.append(VOCAL_DESCRIPTORS[t])
+    lang = (vocal_language or "").strip().lower()
+    if lang and lang not in ("unknown", "auto", "follow"):
+        d = LANG_DESCRIPTORS.get(lang)
+        if d:
+            bits.append(d)
+    return bits
+
+
+# —— 段落 标签 解析 ——
+#   用户 的 标签 是 最准 的 规格: 「[Verse1｜男声 粤语]」= 这段 男声 唱 粤语.
+#   但 标签 里 的 中文 会 被 当成 **歌词内容** 一起 编码 —— 唱出来 就是 普通话 口音
+#   (粤语/国语 混着 来), 段落 结构 也 被 破坏 (「｜」 根本 不是 结构词).
+#   所以 标签 要 **翻译** 而不是 直接 丢给 引擎:
+#     · 结构 词 留 ASCII (Verse1/Chorus...)      -> 引擎 认 结构
+#     · 人声/语言 拎出来 -> 提示词 里 的 「人声计划」 -> 提示词 才是 DiT 真正 吃 的 条件.
+# 引擎 认 的 段落 词表 (上游 openrouter_adapter 的 marker 列表 + 它 自己的 示例
+# "[Verse 1] / [Chorus] / [Bridge] / [Intro] / [Outro] / [Pre-Chorus 1] / [Hook 1] / [Refrain] / [Instrumental]").
+# 用户 写 的 是 "[Pre1]" 这种 —— 引擎 不认, 会被 当成 普通 歌词 唱 出来.
+_STRUCT_ALIAS = {
+    # 英文 (大小写 不敏感)
+    "verse": "Verse", "verses": "Verse", "v": "Verse",
+    "prechorus": "Pre-Chorus", "pre": "Pre-Chorus",
+    "chorus": "Chorus", "c": "Chorus",
+    "hook": "Hook", "refrain": "Refrain",
+    "bridge": "Bridge", "intro": "Intro", "outro": "Outro", "ending": "Outro",
+    "instrumental": "Instrumental", "inst": "Instrumental", "interlude": "Instrumental",
+    "break": "Break", "drop": "Drop", "rap": "Rap", "solo": "Solo",
+    # 中文 别名
+    "主歌": "Verse", "第一段": "Verse", "副歌": "Chorus", "高潮": "Chorus",
+    "前奏": "Intro", "序奏": "Intro", "尾奏": "Outro", "尾声": "Outro",
+    "结尾": "Outro", "桥段": "Bridge", "间奏": "Instrumental", "器乐": "Instrumental",
+    "过渡": "Break", "念白": "Rap", "说唱": "Rap", "独唱": "Verse",
+    "合唱": "Chorus", "和声": "Chorus",
+}
+_VOICE_ZH = {
+    "男声": "male vocal", "女声": "female vocal",
+    "双人": "male and female duet vocals", "对唱": "male and female duet vocals",
+    "男女": "male and female duet vocals",
+    "和声": "male and female duet vocals", "合唱": "choir vocals",
+    "轻哼": "humming vocal", "哼唱": "humming vocal",
+    "粤语": "Cantonese vocals", "国语": "Mandarin vocals", "普通话": "Mandarin vocals",
+    "英文": "English vocals", "英语": "English vocals",
+    "日语": "Japanese vocals", "韩语": "Korean vocals",
+}
+# 唱法/音色 细节 —— 也 可以 写 在 标签 的 ｜ 后面, 会 一并 进 提示词.
+_VOICE_STYLE_ZH = {
+    "低沉": "deep low-register vocal", "沙哑": "raspy vocal", "气声": "breathy vocal",
+    "温柔": "soft gentle vocal", "清亮": "clear bright vocal", "空灵": "airy ethereal vocal",
+    "磁性": "magnetic husky vocal", "高八度": "higher-register vocal",
+    "低八度": "lower-register vocal", "真假声": "falsetto vocal",
+    "耳语": "whispered vocal", "呢喃": "murmured vocal", "呐喊": "shouting vocal",
+    "转音": "vibrato singing", "渐强": "building vocal intensity",
+    "收声": "fading vocal", "怒唱": "furious intense vocal",
+    "吟唱": "chanting vocal", "说唱": "rap vocal", "清唱": "a cappella vocal",
+}
+_LANG_OF = {"粤语": "yue", "国语": "zh", "普通话": "zh", "英文": "en",
+            "英语": "en", "日语": "ja", "韩语": "ko"}
+_TAG_RE = re.compile(r"^\s*\[([^\]]{1,60})\]\s*$")
+
+
+def _canon_section(tag):
+    """标签 -> 引擎 认 的 写法 ('[Verse 1]'); 认 不出 就 原样 返回 (去掉 非 ASCII)."""
+    raw = tag.strip()
+    m = re.search(r"^(.*?)[\s_-]*(\d{1,2})$", raw)
+    base = (m.group(1) if m else raw).strip()
+    num = m.group(2) if m else ""
+    key = re.sub(r"[\s_\-]+", "", base).lower()
+    canon = _STRUCT_ALIAS.get(key)
+    if canon is None:
+        canon = _STRUCT_ALIAS.get(base.lower())
+    if canon is None:
+        # 认 不出 的 标签: 只 留 ASCII, 别 让 中文 被 唱 出来
+        ascii_only = re.sub(r"[^\w\s\-]", "", raw, flags=re.UNICODE).strip()
+        return ascii_only or "Verse"
+    return ("%s %s" % (canon, num)).strip()
+
+
+def parse_lyric_tags(lyrics):
+    """段落 标签 -> (干净歌词, 人声计划, 语言提示).
+
+    · 标签 规范化 成 引擎 认 的 写法 ([Pre1] -> [Pre-Chorus 1], [Verse1] -> [Verse 1])
+    · 标签 里 的 人声/语言 备注 (｜男声 粤语) 拎出来 -> 提示词 里 的 「人声计划」
+      (DiT 真正 吃 的 是 提示词; 中文 留在 标签 里 会被 当 歌词 唱, 变成 普通话 口音)
+    · 语言 提示 是 语言码 (yue/zh/en/...) —— 调用方 没 指定 语言 时 用 标签 里 读到 的.
+    """
+    if not lyrics:
+        return "", "", ""
+    out, plan, lang = [], [], ""
+    for line in lyrics.splitlines():
+        m = _TAG_RE.match(line)
+        if not m:
+            out.append(line)
+            continue
+        raw = m.group(1)
+        parts = [q.strip() for q in re.split(r"[｜|丨·/]", raw) if q.strip()]
+        head = _canon_section(parts[0] if parts else "verse")
+        rest = " ".join(parts[1:]) if len(parts) > 1 else ""
+        bits = []
+        for zh, en in _VOICE_ZH.items():
+            if zh in rest:
+                if zh in _LANG_OF:
+                    if not lang:
+                        lang = _LANG_OF[zh]      # 语言 全局 说 一次 就 够
+                else:
+                    bits.append(en)
+        for zh, en in _VOICE_STYLE_ZH.items():
+            if zh in rest:
+                bits.append(en)
+        # 认 不出 的 中文 备注: 原样 带上去 (引擎 看 不 懂 也会 当 描述, 总 比 丢掉 好)
+        #   先 把 已经 认出来 的 词 从 备注 里 摘掉, 别 重复.
+        _leftover = rest
+        for zh in list(_VOICE_ZH) + list(_VOICE_STYLE_ZH):
+            if zh in _leftover:
+                _leftover = _leftover.replace(zh, " ")
+        for w in re.split(r"[\s,，、;；/|]+", _leftover):
+            w = w.strip()
+            if len(w) >= 2:
+                bits.append(w)
+        if bits:
+            plan.append("%s: %s" % (head, ", ".join(dict.fromkeys(bits))))
+        out.append("[%s]" % head)
+    return "\n".join(out), "; ".join(plan), lang
+
+
+def augment_prompt(prompt, vocal_type=None, vocal_language=None):
+    """把 人声 描述 补进 提示词 —— 已经 有 了 就 不 重复 加 (幂等)."""
+    p = (prompt or "").strip()
+    bits = vocal_prompt_bits(vocal_type, vocal_language)
+    if not bits:
+        return p
+    low = p.lower()
+    add = [b for b in bits if b.lower() not in low]
+    if not add:
+        return p
+    tail = ", ".join(add)
+    return (p + ", " + tail) if p else tail
+
+
+_TIME_SIG_RE = re.compile(r"^\s*(\d{1,2})\s*(?:/\s*(\d{1,2}))?\s*$")
+
+
+def normalize_timesig(ts):
+    """拍号 归一化 —— '4' -> '4/4', '6/8' -> '6/8', 认 不得 就 返回 ''.
+
+    拍号 是 「分子/分母」 (4/4、3/4、6/8、5/4 …), 不是 裸数字.
+    以前 界面 给 的 是 裸数字, 后端 一律 按 /4 拼 —— 选 "6" 会 变成 "6/4" 这种 怪拍子.
+    """
+    m = _TIME_SIG_RE.match(str(ts or ""))
+    if not m:
+        return ""
+    num = int(m.group(1))
+    den = int(m.group(2)) if m.group(2) else 4
+    if num <= 0 or den <= 0 or num > 32 or den > 32:
+        return ""
+    return "%d/%d" % (num, den)
+
+
+def timesig_phrase(ts):
+    """拍号 -> 提示词 里 的 那 一 句 ('in 4/4 time'); 没有 就 空."""
+    t = normalize_timesig(ts)
+    return ("in %s time" % t) if t else ""
+
+
+_KEY_RE = re.compile(r"^\s*([A-Ga-g])\s*([#b♯♭]?)\s*(m|min|minor|maj|major|小调|大调)?\s*$")
+
+
+def normalize_key(k):
+    """调性 归一化 —— 'C' -> 'C major', 'Am' -> 'A minor', 'f#m' -> 'F# minor'.
+
+    调性 就是 曲 的 调子 (主音 + 大调/小调). 认 不得 的 直接 忽略, 不 污染 提示词.
+    """
+    m = _KEY_RE.match(str(k or ""))
+    if not m:
+        return ""
+    letter = m.group(1).upper()
+    acc = {"#": "#", "b": "b", "♯": "#", "♭": "b"}.get(m.group(2) or "", "")
+    mode = (m.group(3) or "").lower()
+    minor = mode in ("m", "min", "minor", "小调")
+    return "%s%s %s" % (letter, acc, "minor" if minor else "major")
+
 
 # ===== 全局 GPU 串行 锁 (2026-12-06) =====
 #   用户 的 硬 要求: 所有 事 都 必须 串行, 不能 并行.
@@ -229,19 +444,21 @@ def our_mlx_status():
         return {"available": False, "running": False, "error": str(e)}
 
 
-def _stage_audio(path):
+def _stage_audio(path, title=""):
     """把 成品 复制 到 统一 输出 目录 (~/Documents/MLX Studio 输出/音频/).
 
     我们 自研 的 引擎 把 歌 存在 ~/.ours/ace-songs/... (带 song.json 元数据),
     那个 目录 不 在 /out/ 的 搜索 范围 里 —— 直接 给 basename 会 404,
     界面 里 就 播 不 出 声音. 这里 复制 一 份 到 输出 目录 (命名 跟 别的 产物 一致),
     顺便 把 song.json 也 带 过去 (改 同名 .json), 资料库 跨 重启 还能 扫 到.
+
+    文件名 用 **歌名** (没 歌名 才 用 mx_audio_<时间戳>) —— 访达 里 一眼 就 认得出.
     """
     if not path or not os.path.isfile(path):
         return path
     try:
         ext = os.path.splitext(path)[1] or ".mp3"
-        dst = outputs.path_for("audio", "mx_audio", ext)
+        dst = outputs.path_for_named("audio", title, ext)
         shutil.copyfile(path, dst)
         meta = os.path.join(os.path.dirname(path), "song.json")
         if os.path.isfile(meta):
@@ -264,14 +481,145 @@ def _dur_reason(info):
         return info.get("capped") or ""
 
 
+def _audio_out_path(out_dir, title, ext):
+    """成品 落 盘 的 路径 —— 有 歌名 就 用 歌名.
+
+    批量 出歌 会 自带 一个 子目录 (out_dir), 那 时 就 落 在 那个 子目录 里 (别 跑 回 根目录);
+    单独 出歌 则 落 统一 的 音频 目录.
+    """
+    if out_dir:
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception:
+            pass
+        base = outputs.safe_name(title) or ("mx_audio_%d" % int(time.time()))
+        return os.path.join(out_dir, "%s.%s" % (base, str(ext).lstrip(".")))
+    return outputs.path_for_named("audio", title, ext)
+
+
+# —— 书面语 -> 粤语字 ——
+#   为什么 需要 这个: 引擎 的 语言标记 (# Languages yue) 和 caption 里 的 "Cantonese vocals"
+#   都 是 **软提示**; 真正 决定 发音 的 是 **字 本身** 的 先验 —— 晚风拍岸/对望之间 这些
+#   书面语 汉字 在 训练数据 里 绝大多数 是 普通话 读音, 所以 哪怕 语言标记 写成 yue,
+#   唱 出来 还是 普通话. 而 嘅/係/唔/咗/哋/嗰/冇/啲/佢/乜嘢 这些 粤语字 在 普通话 数据 里 几乎 不出现,
+#   引擎 对 它们 的 先验 就是 粤语读音 -> 换成 粤语字, 口音 才 会 翻过去.
+_YUE_KEEP = ("目的", "目的性", "有的", "有的放矢", "的确", "别的", "似的", "千真万确", "一方面")
+_YUE_SUBST = {
+    "对不起": "對唔住", "没有": "冇", "我们": "我哋", "你们": "你哋", "他们": "佢哋",
+    "什么": "乜嘢", "怎么": "點解", "这样": "咁", "那样": "噉", "这么": "咁",
+    "一起": "一齐", "现在": "而家", "还是": "仲係", "就是": "就係", "但是": "但係",
+    "因为": "因為", "说话": "講嘢", "告诉": "話俾", "东西": "嘢", "时候": "時候",
+    "觉得": "覺得", "喜欢": "鍾意", "认识": "識", "记得": "記得", "回来": "返嚟",
+    "过来": "過嚟", "起来": "起嚟", "出来": "出嚟", "进去": "入去", "已经": "已經",
+    "或许": "或者", "也许": "或者", "终于": "終於", "眼泪": "眼淚", "声音": "聲音",
+    "房间": "房間", "钥匙": "鎖匙", "石头": "石頭", "影子": "影子", "拥抱": "擁抱",
+    "温柔": "溫柔", "孤独": "孤獨", "永远": "永遠", "呼吸": "呼吸", "瞬间": "瞬間",
+    "温暖": "溫暖", "燃烧": "燃燒", "灰烬": "灰燼", "写信": "寫信", "余烬": "餘燼",
+    "从来": "從來", "留下": "留低", "放开": "放開", "放下": "放下", "继续": "繼續",
+    "决定": "決定", "选择": "選擇", "寻找": "搵", "原来": "原來", "真的": "真係",
+    "有些": "有啲", "感觉": "感覺", "寂寞": "寂寞", "难过": "難過", "开心": "開心",
+    "愤怒": "憤怒", "挣扎": "掙扎", "逃避": "逃避", "原谅": "原諒", "犹豫": "猶豫",
+    "后悔": "後悔", "遗憾": "遺憾", "快乐": "快樂", "幸福": "幸福", "痛苦": "痛苦",
+    "面对": "面對", "承担": "承擔", "现实": "現實", "回忆": "回憶", "记忆": "記憶",
+    "遗忘": "遺忘", "谢谢": "多謝", "再见": "再見",
+}
+_YUE_SUBST.update({
+    "他": "佢", "她": "佢", "它": "佢", "这": "呢", "那": "嗰", "们": "哋",
+    "是": "係", "不": "唔", "了": "咗", "说": "講", "讲": "講", "吗": "咩", "啊": "呀", "吧": "啦",
+})
+
+
+def to_cantonese_chars(text):
+    """书面语 汉字 -> 粤语字（少数 词 保留 正确 写法）."""
+    if not text:
+        return text
+    out = str(text)
+    for a, b in sorted(_YUE_SUBST.items(), key=lambda kv: (-len(kv[0]), kv[0])):
+        out = out.replace(a, b)
+    for keep in _YUE_KEEP:                      # 的 -> 嘅（带 例外）
+        out = out.replace(keep, "\x00%s\x00" % keep)
+    out = out.replace("的", "嘅")
+    for keep in _YUE_KEEP:
+        out = out.replace("\x00%s\x00" % keep, keep)
+    return out
+
+
 def generate(payload, out_dir=None, timeout=1200):
     """出一首歌. 返回 dict:
        {"ok":bool, "path":..., "sec":..., "engine":"mlx"|"ace",
         "title":..., "duration":..., "error":...}
     """
-    prompt = (payload.get("prompt") or payload.get("caption") or "").strip()
+    # —— 段落 标签 先 解析 ——
+    #   标签 是 用户 最准 的 规格 (「[Verse1｜男声 粤语]」): 中文 备注 不能 当 歌词 唱,
+    #   要 变成 提示词 里 的 「人声计划」; 标签 里 读到 的 语言 也 算数.
     lyrics = (payload.get("lyrics") or "").strip()
+    lyrics, vocal_plan, tag_lang = parse_lyric_tags(lyrics)
+    # 粤语字 转换（可选）—— 换 完 引擎 的 发音 先验 才 会 翻 到 粤语
+    if payload.get("cantonese_chars"):
+        lyrics = to_cantonese_chars(lyrics)
+    vlang = payload.get("vocal_language")
+    if (not vlang or str(vlang).strip().lower() in ("unknown", "auto", "follow", "")) and tag_lang:
+        vlang = tag_lang
+    # —— 粤语 -> 粤拼 (Jyutping) ——
+    #   ACE 的 5Hz LM 词表 里 **没有 汉字**: 它 的 歌词 是 「罗马拼音+声调数字」.
+    #   喂 汉字 -> LM 自己 转成 **普通话** 拼音 -> 国粤 混唱 + 吃词.
+    #   喂 粤拼 -> LM 原样保留, DiT 照着 唱 (实测 有效).
+    #   所以: 界面 里 照常 写 中文, 出歌 前 自动 转 粤拼.
+    roman_report = None
+    _roman_plan = ""
+    # 时长 估算 要 用 **原始 歌词** (汉字) —— 界面 上 显示 的 那个 数 就是 用 它 算 的.
+    #   转 完 粤拼 再 算, 两边 会 对不上 (界面 250 秒 / 服务端 450 秒).
+    est_lyrics = lyrics
+    if lyrics and not bool(payload.get("instrumental")):
+        _vl = str(vlang or "").strip().lower()
+        # ⚠ 只 对 **ACE** 转 粤拼 —— Music3 原生 吃 汉字, 给 它 粤拼 等于 唱 乱码.
+        _mdl = str(payload.get("model") or "").lower()
+        _is_music3 = ("music3" in _mdl) or ("minimax" in _mdl)
+        if _vl == "yue" and not _is_music3 and payload.get("yue_romanize", True):
+            try:
+                import yue_romanize as YR
+                if YR.available() and YR.has_han(lyrics):
+                    lyrics, roman_report = YR.romanize_lyrics(lyrics)
+                    # 说话人 标签 被 剥 掉 了 -> 补进 人声计划 (引擎 只 看 提示词)
+                    _sp = sorted(set(s["label"] for s in (roman_report.get("speakers") or [])))
+                    if _sp:
+                        _roman_plan = "alternating vocals by line: " + "/".join(_sp)
+            except Exception as e:
+                _log("粤拼 转换 失败 (原样 送 引擎):", e)
+                roman_report = {"ok": False, "error": str(e)}
+    prompt = (payload.get("prompt") or payload.get("caption") or "").strip()
+    # 人声 (男声/女声/对唱) + 人声 语言 —— 补进 提示词, 两个 引擎 都 认.
+    prompt = augment_prompt(prompt, payload.get("vocal_type"), vlang)
+    # 段落 人声计划 (从 标签 来) —— DiT 真正 吃 的 是 提示词, 标签 的 信息 要 落到 这儿.
+    if vocal_plan:
+        prompt = (prompt + ". Vocal plan: " + vocal_plan) if prompt else vocal_plan
+    if _roman_plan:
+        prompt = (prompt + ". " + _roman_plan) if prompt else _roman_plan
+    # 拍号 —— 也 写进 提示词 (我们 自研 的 引擎 只 看 提示词, 没有 单独 的 拍号 参数).
+    #   跟 BPM / 调性 一样: 4/4、3/4、6/8 这种 正规 写法.
+    _ts = timesig_phrase(payload.get("timesignature"))
+    if _ts and _ts.lower() not in prompt.lower():
+        prompt = (prompt + ", " + _ts) if prompt else _ts
+    # 调性 —— 同样 写进 提示词 (自研 引擎 只 看 提示词).
+    _ks = normalize_key(payload.get("keyscale"))
+    if _ks:
+        _kp = "key " + _ks
+        if _kp.lower() not in prompt.lower():
+            prompt = (prompt + ", " + _kp) if prompt else _kp
     instrumental = bool(payload.get("instrumental"))
+    raw_lyrics = est_lyrics
+    struct_secs = payload.get("structure_seconds")
+    do_structure = payload.get("structure", False) is not False
+    # —— 结构 补全 (前奏 / 间奏 / 尾奏) ——
+    #    只 算 时长 不 够: 引擎 也 要 **看到** 这些 标记, 才 会 真的 留白.
+    #    不 想 补 的 话: 请求里 带 "structure": false.
+    structured = []
+    if do_structure and lyrics and not instrumental:
+        try:
+            import music_duration as MD
+            lyrics, structured = MD.structure_lyrics(lyrics, seconds=struct_secs)
+        except Exception:
+            structured = []
     # —— 时长: 给 数字 (手动), 或者 "auto" (按 歌词 结构 自动 算) ——
     raw_dur = payload.get("duration_seconds")
     if raw_dur is None:
@@ -285,17 +633,31 @@ def generate(payload, out_dir=None, timeout=1200):
     except Exception:
         pass
     dur_info = None
+    if not auto and raw_dur is not None and str(raw_dur).strip() != "":
+        try:
+            float(raw_dur)
+        except (TypeError, ValueError):
+            return {"ok": False, "code": 400,
+                    "error": 'duration_seconds 得 是 数字 或 "auto" (收到 %r)' % (raw_dur,)}
     if auto:
         import music_duration as MD
-        dur, dur_info = MD.estimate(lyrics, instrumental=instrumental, max_s=max_dur)
+        dur, dur_info = MD.estimate(raw_lyrics, instrumental=instrumental, max_s=max_dur,
+                                    structure=do_structure, structure_seconds=struct_secs,
+                                    bpm=payload.get("bpm"))
     else:
         try:
             dur = float(raw_dur)
         except (TypeError, ValueError):
             dur = 60.0
         dur = max(10.0, min(max_dur, dur))
-        if dur_info is None and float(raw_dur or 0) > max_dur:
-            dur_info = {"capped": "超过 引擎 上限 %d 秒, 已 按 上限" % int(max_dur)}
+        if dur_info is None:
+            # ⚠ 这 行 之前 直接 float(raw_dur) —— 传 "abc" 会 ValueError 把 连接 断 掉.
+            try:
+                _raw_f = float(raw_dur or 0)
+            except (TypeError, ValueError):
+                _raw_f = 0.0
+            if _raw_f > max_dur:
+                dur_info = {"capped": "超过 引擎 上限 %d 秒, 已 按 上限" % int(max_dur)}
     seed = payload.get("seed")
     title = (payload.get("title") or "").strip() or "未命名"
 
@@ -330,16 +692,20 @@ def generate(payload, out_dir=None, timeout=1200):
                 with _gpu_lock("出歌"):
                     path, msg = _OURS.generate(
                         prompt, lyrics=lyrics, duration=dur, instrumental=instrumental,
-                        bpm=payload.get("bpm"), keyscale=payload.get("keyscale"),
+                        bpm=payload.get("bpm"), keyscale=_ks or payload.get("keyscale"),
                         language=payload.get("vocal_language"), model_id=ours_model,
-                        seed=seed,
+                        seed=seed, steps=payload.get("steps"),
                         timeout=timeout)
                 if path:
-                    path = _stage_audio(path)
+                    path = _stage_audio(path, title)
                     return {"ok": True, "path": path, "sec": round(time.time() - t0, 1),
                             "engine": "mlx-ours", "title": title, "duration": dur,
                             "model": ours_model or _OURS.MODEL_ID, "note": msg,
-                            "duration_auto": bool(auto), "duration_reason": _dur_reason(dur_info)}
+                            "duration_auto": bool(auto), "duration_reason": _dur_reason(dur_info),
+                            "vocal_plan": vocal_plan, "lyric_language": vlang or "",
+                            "yue_romanized": bool(roman_report and roman_report.get("ok")),
+                            "roman_report": roman_report or {},
+                            "lyrics_sent": lyrics}
                 _log("我们 的 MLX 引擎 出不了 (降级):", msg)
         except Exception as e:
             _log("我们 的 MLX 引擎 异常 (降级):", e)
@@ -352,7 +718,7 @@ def generate(payload, out_dir=None, timeout=1200):
             if st == 200 and raw[:4] == b"RIFF":
                 out_dir = out_dir or outputs.dir_for("audio")
                 os.makedirs(out_dir, exist_ok=True)
-                p = os.path.join(out_dir, "mx_music_%d.wav" % int(time.time()))
+                p = _audio_out_path(out_dir, title, "wav")
                 with open(p, "wb") as f:
                     f.write(raw)
                 p = _wav_to_mp3(p)
@@ -413,7 +779,7 @@ def generate(payload, out_dir=None, timeout=1200):
                                                timeout=120).read()
                 out_dir = out_dir or outputs.dir_for("audio")
                 os.makedirs(out_dir, exist_ok=True)
-                p = os.path.join(out_dir, "mx_music_%d.mp3" % int(time.time()))
+                p = _audio_out_path(out_dir, title, "mp3")
                 with open(p, "wb") as f:
                     f.write(au)
                 return {"ok": True, "path": p, "sec": round(time.time() - t0, 1),
@@ -616,6 +982,12 @@ def batch(items, out_dir=None, concurrency=1, model=None, backend="mlx"):
                    "instrumental": bool(it.get("instrumental")),
                    "duration_seconds": it.get("duration") or 120,
                    "title": title}
+        # 人声 / 语言 / 步数 / 结构 —— 清单 里 也 能 逐 首 指定
+        for k in ("vocal_type", "vocal_language", "steps"):
+            if it.get(k) is not None:
+                payload[k] = it[k]
+        if it.get("structure") is not None:
+            payload["structure"] = bool(it["structure"])
         if it.get("duration_auto"):
             payload["duration_seconds"] = "auto"
         if it.get("seed") is not None:
@@ -675,25 +1047,20 @@ def unload_music():
         try:
             if _OURS.available():
                 _OURS.stop()
-                out.append("我们 的 MLX 引擎: ✅ 已 卸载 (进程 停了, 内存 放 掉)")
+                out.append("已 卸载 (进程 停了, 内存 放 掉)")
         except Exception as e:
-            out.append("我们 的 MLX 引擎: ❌ %s" % e)
+            out.append("❌ %s" % e)
+    # 闭源 MLX-Serve 只是 **兜底** —— 装 了 的 机器 上 顺 带 卸 一下;
+    # 没 装 是 正常 的, 不 往 提示 里 塞 那些 吓人 又 没 用 的 话.
     try:
         st, _d = _http_json(MLX_SERVE + "/v1/unload-model", timeout=30,
                              data={"model": MLX_MUSIC_MODEL})
-        out.append("闭源 MLX-Serve: %s" % ("✅ 已 卸载" if st == 200 else "❌ %s" % st))
+        if st == 200:
+            out.append("闭源 MLX-Serve: 也 已 卸载")
     except Exception as e:
-        if "refused" in str(e) or "连不上" in str(e):
-            out.append("闭源 MLX-Serve: 没 装 (正常)")
-        else:
+        if not ("refused" in str(e) or "连不上" in str(e)):
             out.append("闭源 MLX-Serve: ❌ %s" % e)
-    try:
-        ace = os.environ.get("ACE_MUSIC_URL", "http://127.0.0.1:7861")
-        _http_json(ace + "/health", timeout=5)
-        out.append("ACE-Step: 服务 还 在 (它 常驻 进程, 卸载 = 停 服务)")
-    except Exception:
-        out.append("ACE-Step: 没 起 来")
-    return "\n".join(out)
+    return "\n".join(out) or "没 装 任何 引擎"
 
 
 def load_music(model_id=None):
@@ -707,28 +1074,28 @@ def load_music(model_id=None):
                 # ⚠ 我们 的 引擎 是 **子进程**, 它 自己 不 拿 锁 → 由 父进程 (服务端) 拿.
                 with _gpu_lock("出歌-装模型"):
                     ok = _OURS.start(mid if mid.startswith("ours/") else None)
-                out.append("我们 的 MLX 引擎: %s" % ("✅ 已 加载" if ok else "❌ 起 不 来"))
+                st = _OURS.status()
+                if ok:
+                    secs = st.get("load_s")
+                    out.append("已 加载 %s%s" % (st.get("name") or mid,
+                                                ("（%s 秒）" % secs) if secs else ""))
+                else:
+                    out.append("❌ 起 不 来: %s" % (st.get("last_error") or ""))
             else:
-                out.append("我们 的 MLX 引擎: ❌ 组件 不 全 (权重/代码/解释器)")
+                out.append("❌ 组件 不 全 (权重/代码/解释器)")
         except Exception as e:
-            out.append("我们 的 MLX 引擎: ❌ %s" % e)
+            out.append("❌ %s" % e)
+    # 闭源 MLX-Serve 只是 **兜底** —— 装 了 的 机器 上 顺 带 载 一下;
+    # 没 装 是 正常 的, 不 往 提示 里 塞 那些 吓人 又 没 用 的 话.
     try:
         st, _d = _http_json(MLX_SERVE + "/v1/load-model", timeout=900,
                             data={"model": MLX_MUSIC_MODEL, "capability": "music"})
-        out.append("闭源 MLX-Serve: %s" % ("✅ 已 加载" if st == 200 else "❌ %s" % st))
+        if st == 200:
+            out.append("闭源 MLX-Serve: 也 已 加载")
     except Exception as e:
-        # 闭源 那 个 App 用户 已经 删 了 —— 连 不 上 是 正常 的, 别 报 错 吓人
-        if "refused" in str(e) or "连不上" in str(e):
-            out.append("闭源 MLX-Serve: 没 装 (正常 —— 我们 用 自己 的 引擎)")
-        else:
+        if not ("refused" in str(e) or "连不上" in str(e)):
             out.append("闭源 MLX-Serve: ❌ %s" % e)
-    try:
-        ace = os.environ.get("ACE_MUSIC_URL", "http://127.0.0.1:7861")
-        _http_json(ace + "/health", timeout=8)
-        out.append("ACE-Step: ✅ 服务 在 跑")
-    except Exception:
-        out.append("ACE-Step: 没 起 来 (MLX 够 用)")
-    return "\n".join(out)
+    return "\n".join(out) or "没 装 任何 引擎"
 
 
 def health():

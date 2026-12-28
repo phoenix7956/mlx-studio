@@ -198,6 +198,23 @@ class LLMEngine:
         self.model,self.tokenizer=_mlx_load(str(mp), lazy=False)
         gc.collect()
     def _drop(self):
+        # 多模态 (VLM) 走 的 是 独立 worker 进程 —— 权重 装 在 那 个 进程 的 地址 空间 里.
+        # 这里 只 del 引用 的话, worker 还 活着, 那 一 份 权重 (20G+ 量级) 永远 回 不 来:
+        #   机器 内存 被 吃 住 → 后 面 的 出片 被 内存 护栏 拦 住 (504 内存不够出片),
+        #   而 「模型」页 上 显示 的 是 已 卸载 —— 状态 和 实际 对 不 上.
+        # 所以 卸载 必须 把 worker 进程 一起 收 掉.
+        proc = getattr(self, "_vlm_p", None)
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+            self._vlm_p = None
         if self.model is not None:
             del self.model; self.model=None
         if self.tokenizer is not None:

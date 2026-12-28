@@ -47,7 +47,7 @@ CRASH_FILE = ".last_crash"
 
 
 def _crash_path():
-    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_server")
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_studio")
     try:
         os.makedirs(home, exist_ok=True)
     except Exception:
@@ -116,7 +116,7 @@ def driver_healthy(timeout=150):
     """
     import subprocess
     import sys as _sys
-    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_server")
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_studio")
     cands = [os.path.join(home, "mlx_probe.py"),
              os.path.join(os.path.dirname(os.path.abspath(__file__)), "mlx_probe.py")]
     probe = None
@@ -142,7 +142,7 @@ SERVER_RUNNING_FILE = ".server_running"
 
 
 def _gpu_loaded_path():
-    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_server")
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_studio")
     try:
         os.makedirs(home, exist_ok=True)
     except Exception:
@@ -189,7 +189,7 @@ def gpu_loaded_age_s():
 
 
 def _server_running_path():
-    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_server")
+    home = os.environ.get("MLX_STUDIO_HOME") or os.path.expanduser("~/.ours/mlx_studio")
     try:
         os.makedirs(home, exist_ok=True)
     except Exception:
@@ -259,7 +259,7 @@ def _default_gpu_lock_path():
 
     ⚠ 2026-12-06 (踩 过 两 个 坑):
       ① 原来 是 `os.path.expanduser("~/.ours/.mlx-gpu.lock")` —— 纯 靠 HOME 推导.
-         问题: Codex 沙箱 里 HOME 指向 沙箱 home, 而 真正 的 mlx_server 跑 在
+         问题: Codex 沙箱 里 HOME 指向 沙箱 home, 而 真正 的 mlx_studio 跑 在
          HOME=/Users/feng → 两边 用 的 是 **两把 不同的 锁** → 沙箱 里 的 压测
          完全 拦不住 真正 的 服务 (反之亦然).
       ② 改成 "从 MLX_STUDIO_HOME 推导" 也 不 够 —— 没 source env.sh 的 进程
@@ -268,8 +268,8 @@ def _default_gpu_lock_path():
       (pwd 查 出来 的, 不 是 $HOME) → 沙箱 里 和 真实 服务 **共用 一把 锁**.
     """
     home = os.environ.get("MLX_STUDIO_HOME") or os.path.join(_real_home(), ".ours",
-                                                            "mlx_server")
-    # MLX_STUDIO_HOME = ~/.ours/mlx_server → 锁 要 放在 ~/.ours/ (与 HOME 同级)
+                                                            "mlx_studio")
+    # MLX_STUDIO_HOME = ~/.ours/mlx_studio → 锁 要 放在 ~/.ours/ (与 HOME 同级)
     d = os.path.dirname(os.path.expanduser(home))
     return os.path.join(d, ".mlx-gpu.lock")
 

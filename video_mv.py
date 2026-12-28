@@ -96,16 +96,22 @@ def _b64(path):
 
 
 def _resolve(path):
-    """相对 路径 -> 绝对 路径 (只 允许 在 输出 目录 里)."""
+    """路径 -> 绝对 路径 (只 允许 在 输出目录 里).
+
+    ⚠ 之前 绝对路径 直接 放行 —— 任何 本机 文件 (比如 /etc/hosts) 都 能 被
+      当 成 关键帧/配乐 混进 产物 回传; 相对路径 的 前缀 判断 也 少了 分隔符
+      ("…/MLX Studio 输出_evil" 这种 兄弟目录 能 骗过 前缀).
+    """
     if not path:
         return None
     if path.startswith("file://"):
         path = path[7:]
-    root = _root()
+    root = os.path.normpath(_root())
     if os.path.isabs(path):
-        return path if os.path.isfile(path) else None
-    p = os.path.normpath(os.path.join(root, str(path).lstrip("/")))
-    if not p.startswith(os.path.normpath(root)):
+        p = os.path.normpath(path)
+    else:
+        p = os.path.normpath(os.path.join(root, str(path).lstrip("/")))
+    if p != root and not p.startswith(root + os.sep):
         return None
     return p if os.path.isfile(p) else None
 
@@ -299,11 +305,16 @@ def strip_audio(path):
 
 
 # ------------------------------------------------------------------ 镜头 (本机)
-def _shot_local(srv, prompt, first, last, seconds, width, height, steps, seed, out_dir):
+def _shot_local(srv, prompt, first, last, seconds, width, height, steps, seed,
+                out_dir, model=None):
     q = {"prompt": [prompt], "sec": ["%.2f" % float(seconds)],
          "steps": [str(steps)], "seed": [str(int(seed))],
          "width": [str(width)], "height": [str(height)],
          "first_frame_image": [_b64(first)]}
+    # ⚠ model 必须 传 下去 —— 不 传 就 用 内核 默认 (h3-4bit),
+    #   但 资料库 / 回执 会 写 「8bit」, 两 边 对 不 上 (实际 4bit, 记录 8bit).
+    if model:
+        q["model"] = [str(model)]
     if last:
         q["last_frame_image"] = [_b64(last)]
     if out_dir:
@@ -344,14 +355,15 @@ def _scp_pull(remote_path, local_dir):
 
 
 def _shot_remote_node(items, seconds, width, height, steps, seed, local_dir,
-                     on_log=None):
+                     on_log=None, model=None):
     """把 整 个 批次 交 给 远端机 出, 产物 拉 回 本机.
 
     items: [{"prompt":..., "first": <b64>, "last": <b64>}]
     返回: [{"remote_path":..., "local_path":..., "prompt":...}]
     """
     payload = json.dumps({"items": items, "seconds": seconds, "steps": steps,
-                          "width": width, "height": height, "seed": seed})
+                          "width": width, "height": height, "seed": seed,
+                          "model": model})
     cmd = ("curl -sS -m 60 -X POST -H 'Content-Type: application/json' "
            "--data-binary @- http://127.0.0.1:%s/v1/video/batch" % NODE_PORT)
     rc, out, err = _ssh(cmd, timeout=180, stdin=payload.encode("utf-8"))
@@ -405,14 +417,27 @@ def _shot_remote_node(items, seconds, width, height, steps, seed, local_dir,
 
 # ------------------------------------------------------------------ 任务
 def submit(srv, frames, prompts, seconds=5, width=832, height=480, steps=8,
-           seed=42, music=None, node="local", model="h3-4bit"):
+           seed=42, music=None, node="local", model="h3-8bit"):
     """提交 一个 MV 任务 —— 后台 跑, 用 status 查 进度.
+
+    model 默认 8bit (2026-12-16 老板 定: 4bit 颗粒 大, 8bit 干净;
+    .249 96G 装 得 下, 峰值 ~84G, 出片 ~11min/片 vs 4bit ~7min/片).
+    速度 优先 可 显式 传 model="h3-4bit".
 
     frames:  关键帧 路径 列表 (至少 2 张) —— 相邻 两 张 = 一个 镜头
     prompts: 每个 镜头 的 提示词 (不够 就 套用 最后 一 条)
     music:   配乐 路径 (可 空) —— 本机 出歌 产物
     node:    "local" (本机 出镜头) / "remote" (远端机 出镜头, 拉 回 本机)
     """
+    # 电影级 三件套 (2026-12-16 立): 风格词 + 光影词 + 负面词.
+    # 动漫 风 + 电影级 光影 (2026-12-16 老板 定: 就算 电影级 也 用 动漫).
+    # 用户 不 传 prompts 时 套 天台 动漫 夜景 模板; 传 了 就 原样 用.
+    _DEFAULT_STYLE = ("Anime film still, clean lineart, cel shading, "
+                      "painterly, shallow depth of field, volumetric fog, "
+                      "subtle film grain, high dynamic range, anamorphic "
+                      "lens flare. ")
+    _NEGATIVE = ("No text, no subtitles, no watermark, no split screen, "
+                 "no logo, no realistic style.")
     root = _root()
     out_dir = os.path.join(root, "视频", "MV%s" % time.strftime("%m%d%H%M"))
     frames = _materialize(frames, os.path.join(out_dir, "关键帧"))
@@ -420,7 +445,12 @@ def submit(srv, frames, prompts, seconds=5, width=832, height=480, steps=8,
         return {"ok": False, "error": "至少 要 2 张 关键帧"}
     prompts = [str(p).strip() for p in (prompts or []) if str(p).strip()]
     if not prompts:
-        return {"ok": False, "error": "写 点 提示词"}
+        # 不 传 也 不 报错 —— 套 默认 天台 动漫 夜景 模板 (每镜 都 带 三件套)
+        base = ("Night rooftop, a young man in a black jacket stands on the "
+                "edge looking up at the sky, dense city skyline and neon "
+                "towers far below, gentle wind, moody blue hour, warm "
+                "practical lights against cold blue sky. ")
+        prompts = [(_DEFAULT_STYLE + base + " " + _NEGATIVE).strip()]
     music_path = _resolve(music) if music else None
     if music and not music_path:
         return {"ok": False, "error": "找 不 到 那 首 配乐"}
@@ -456,7 +486,7 @@ def submit(srv, frames, prompts, seconds=5, width=832, height=480, steps=8,
                                   "first": _b64(frames[i]),
                                   "last": _b64(frames[i + 1])})
                 got = _shot_remote_node(items, seconds, width, height, steps, seed,
-                                       shot_dir, on_log=_log)
+                                       shot_dir, on_log=_log, model=model)
                 if not got:
                     raise RuntimeError("远端机 没 出 出 镜头")
                 for k, g in enumerate(got):
@@ -484,7 +514,7 @@ def submit(srv, frames, prompts, seconds=5, width=832, height=480, steps=8,
                     _log("▶ 镜头 %d/%d (本机 出)" % (i + 1, shots))
                     p, sec = _shot_local(srv, prompt, frames[i], frames[i + 1],
                                          seconds, width, height, steps,
-                                         seed + i, out_dir)
+                                         seed + i, out_dir, model=model)
                     clips.append(p)
                     with _lock:
                         j = _jobs.get(job_id)

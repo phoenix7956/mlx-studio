@@ -5,13 +5,17 @@ import sys
 import gc
 # Kernel code lives in two places: the rea vendor dir (this repo) and the
 # shared ~/.ours path. Try both so the module works on either host.
+# ⚠ 只 取 **第一个 存在** 的 候选 —— 原来 把 每个 存在 的 都 insert(0),
+#   等于 **最后** 一个 存在 的 排 最前: 开发 机上 ~/Desktop/rea/ours/_vendor 那棵
+#   11 月 的 老树 会 把 新的 ~/.ours/vendor 压 下去 (Krea 引擎 悄悄 用 老代码).
 for _p in (
     os.environ.get("H3M_KREA_DIR", ""),
-    os.path.expanduser("~/.ours/rea-ours/_vendor/krea2_engine_src"),
-    os.path.expanduser("~/Desktop/rea/ours/_vendor/krea2_engine_src"),
+    os.path.expanduser("~/.ours/vendor/krea2_engine_src"),
 ):
-    if _p and os.path.isdir(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
+    if _p and os.path.isdir(_p):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+        break
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from engine import _free
 import mlx_thread
@@ -68,6 +72,7 @@ KREA_DIR = next((d for d in _KREA_CANDIDATES if _has_weights(d)),
 class ImageEngine:
     # 我们 内核 只 跑 Krea-2-Turbo 出图
     model_id = "krea-turbo"
+    SUPPORTS_ADVANCED = True   # Krea 真 支持 SDEdit / 参考图 / 负向提示词
 
     def __init__(self):
         self.pipe=None

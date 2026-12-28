@@ -106,6 +106,11 @@ def known_models():
 class MFluxImageEngine:
     """mflux 出图 引擎 —— 一次 只 挂 一个 模型."""
 
+    # mflux 这 两个 模型 (MOSS / Z-Image) 暂 不 支持 条件生成 (编辑 / 参考图 / 负向提示词).
+    #   generate_advanced 只是 个 占位 桩, 直接 调 会 NotImplementedError → 500.
+    #   api_full 用 这个 标记 区分 「真 支持」 和 「占位」.
+    SUPPORTS_ADVANCED = False
+
     def __init__(self, model_id="z-image-turbo"):
         self.model_id = model_id
         self.pipe = None

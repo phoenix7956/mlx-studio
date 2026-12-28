@@ -159,7 +159,16 @@ def _worker_main(job_file: str) -> int:
                 "prompt": p.get("prompt", ""),
                 "duration_seconds": p.get("duration_seconds", 60),
                 "lyrics": p.get("lyrics", ""),
-                "lang": p.get("lang", "en"),
+                "vocal_language": p.get("vocal_language", ""),
+                "title": p.get("title", ""),
+                "bpm": p.get("bpm", 0),
+                "keyscale": p.get("keyscale", ""),
+                "timesignature": p.get("timesignature", ""),
+                "vocal_type": p.get("vocal_type", ""),
+                "instrumental": p.get("instrumental", False),
+                "model": p.get("model", ""),
+                "seed": p.get("seed", 0),
+                "steps": p.get("steps", 0),
             }, timeout=3600)
             job["result"] = _strip_b64(r)
         else:
@@ -335,6 +344,15 @@ def _tool_submit_image(prompt: str, size: str = "1344x768", model: str = "",
                        steps: int = 0, seed: int = 0) -> dict:
     if not (prompt or "").strip():
         raise RuntimeError("要 提示词")
+    # ⚠ steps 默认 0 —— 内核 的 num_param 只 收 1..50, 于是 默认 参数 必 400.
+    #   缺省 给 4 步 (界面 「快速」 档 同 一个值), 传 了 就 夹 进 合法 区间.
+    try:
+        steps = int(steps)
+    except (TypeError, ValueError):
+        steps = 0
+    if steps <= 0:
+        steps = 4
+    steps = max(1, min(50, steps))
     job = _new_job("image", {"prompt": prompt, "size": size, "model": model,
                               "steps": steps, "seed": seed})
     _spawn_worker(job)
@@ -343,11 +361,25 @@ def _tool_submit_image(prompt: str, size: str = "1344x768", model: str = "",
 
 
 def _tool_submit_music(prompt: str, duration_seconds: int = 60,
-                        lyrics: str = "", lang: str = "en") -> dict:
+                        lyrics: str = "", lang: str = "en", title: str = "",
+                        bpm: int = 0, keyscale: str = "", timesignature: str = "",
+                        vocal_type: str = "", vocal_language: str = "",
+                        instrumental: bool = False, model: str = "",
+                        seed: int = 0, steps: int = 0) -> dict:
+    """出歌. 参数 跟 /v1/music/generate 一致 (gen_contract.py 是 契约).
+
+    duration_seconds=0 或者 传 "auto" 都 走 自动 时长 (按 歌词 + BPM 算).
+    lang 是 vocal_language 的 旧 名 (还 认).
+    """
     if not (prompt or "").strip():
         raise RuntimeError("要 提示词 (曲风/风格/情绪)")
-    job = _new_job("music", {"prompt": prompt, "duration_seconds": duration_seconds,
-                              "lyrics": lyrics, "lang": lang})
+    p = {"prompt": prompt, "duration_seconds": duration_seconds, "lyrics": lyrics,
+         "vocal_language": (vocal_language or lang or ""), "title": title,
+         "bpm": bpm, "keyscale": keyscale, "timesignature": timesignature,
+         "vocal_type": vocal_type, "instrumental": instrumental,
+         "model": model, "seed": seed, "steps": steps}
+    p = {k: v for k, v in p.items() if v not in (None, "", 0, False)}
+    job = _new_job("music", p)
     _spawn_worker(job)
     return {"ok": True, "job_id": job["id"], "status": "running"}
 
@@ -455,8 +487,10 @@ TOOLS = [
      "出图. 返 job_id, 隔 一会儿 用 job_status 查. "
      "size 形如 '1344x768'; 4MP 出图 要 几分钟."),
     ("submit_music", _tool_submit_music,
-     "出歌 (ACE-Step). 返 job_id, 用 job_status 查. "
-     "duration_seconds 是 时长 (引擎 有 上限); lyrics 可 空."),
+     "出歌 (ACE-Step / MiniMax Music3). 返 job_id, 用 job_status 查. "
+     "duration_seconds 是 时长 (0 或 'auto' = 按 歌词+BPM 自动 算); lyrics 可 空; "
+     "bpm 填 了 时长 算得准; vocal_type: female/male/duet_mf/duet_ff/duet_mm/child/choir; "
+     "vocal_language: yue/zh/en/ja/ko …"),
     ("submit_video_batch", _tool_submit_video_batch,
      "批量 出片 (文生视频 / 图生视频 / 首尾帧). items 形如 "
      "[{'prompt':'...', 'first':'<图路径>', 'last':'<图路径>'}]; "

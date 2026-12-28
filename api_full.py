@@ -1,6 +1,6 @@
 """我们自研内核 —— 闭源 MLX-Serve 的 完整功能面 (按 逆向 契约 全量落地).
 
-对应 逆向 规格: ~/Desktop/rea/soak-results/mlxserve/mlx-serve_逆向规格.md
+对应 逆向 规格: ~/.ours/mlx_studio/mlx-studio_逆向规格.md
 对应 原版 机制 表: ~/Documents/Craft Anything/mlx-serve/app/MECHANICS.md
 
 本模块 只管 HTTP 面; 算力 走 srv.engines (llm / image / video / music).
@@ -477,6 +477,17 @@ def llm_model_meta():
     return out
 
 
+def model_id_matches(mid, loaded_id):
+    """catalog 里 的 模型 id 跟 引擎 自报 的 id 对得上 吗.
+
+    配音 工作台 的 voice studio 报 的 是 **去掉 "voice-" 前缀** 的 引擎 id
+    ("chatterbox"), 而 catalog 里 的 id 是 "voice-chatterbox" —— 所以 允许 后缀 匹配.
+    """
+    a=str(mid or ""); b=str(loaded_id or "")
+    if not a or not b:
+        return False
+    return a==b or a.endswith("-"+b)
+
 def model_entries(srv):
     """原版 /v1/models 的 data 行: id / object / capabilities / state / meta."""
     out = []
@@ -492,6 +503,7 @@ def model_entries(srv):
         # 有些 引擎 有 state() —— 它 说 的 是 权重 到底 在 不 在 显存 里.
         # 神经 TTS 的 引擎 对象 懒 创建 (权重 还没 装), 光 看 引擎 在 不 在 会 误报 loaded.
         _st = None
+        _s = None
         if not isinstance(_eng, dict):
             try:
                 _fn = getattr(_eng, "state", None)
@@ -500,13 +512,18 @@ def model_entries(srv):
                     _st = bool(_s["loaded"])
             except Exception:
                 _st = None
+        # 有些 引擎 只 在 state() 里 报 自己 装 的 是 哪个 —— 配音 工作台 的 voice studio
+        # 用 _model_id, 没 有 model_id 属性 —— 拿 state() 里 的 "engine" 补 上,
+        # 不然 它 永远 不算 loaded (模型页 就 不 给 卸载 按钮).
+        if not _mid and isinstance(_s, dict) and _s.get("engine"):
+            _mid = _s.get("engine")
         if _mid and _st is not False:
             loaded_ids.add(str(_mid))
     for it in srv.models_resp().get("models", []):
         cap = it.get("cap", "llm")
         caps = it.get("caps") or CAPS.get(cap, ["chat"])
         mid = it.get("id")
-        loaded = mid in loaded_ids
+        loaded = any(model_id_matches(mid, lid) for lid in loaded_ids)
         present = bool(it.get("present"))
         # 出歌 (music) 是 独立 服务 (ACE-Step :7861) —— 它 一直 挂着 音乐 模型 权重 (~23G 显存).
         # 服务 在 跑 就 算 「已加载」, 模型页 那 一行 才 给 「卸载」 (卸载 = 把 服务 停掉, 释放 显存).
@@ -526,18 +543,23 @@ def model_entries(srv):
                     active_mid=_st.get("model")
             except Exception:
                 pass
+            # 每 一 行 自己 报 「我 这 个 现在 在 不 在 显存 里」:
+            #   · 自研 MLX 引擎 在 跑 -> 只有 它 当前 跑 的 那 一 行 算 loaded
+            #   · ACE-Step :7861 (独立 服务) 在 跑 -> 「ace-step」 别名 那 一 行 算 loaded
+            # 之前 写 成 「loaded_hint and 匹配」—— loaded_hint 恒 为 None, 于是 出歌 的 行
+            # **永远** 显示 ready, 模型页 就 **永远 不 给 「卸载」 按钮** ——
+            # 出歌 占 ~23G 显存, 却 没 地方 能 卸.
             loaded = bool(it.get("loaded_hint"))
-            if active_mid:
-                loaded = loaded and str(active_mid)==str(mid)
-            elif loaded:
+            if active_mid and str(active_mid)==str(mid):
+                loaded = True
+            if not loaded and str(mid)=="ace-step":
                 # 没 登记 活跃 引擎 (老 路径) —— ACE-Step :7861 在 跑 就 算 挂着
-                loaded=False
                 try:
                     import urllib.request as _ur
                     import os as _os
                     _ace = _os.environ.get("ACE_MUSIC_URL", "http://127.0.0.1:7861")
                     _ur.urlopen(_ace + "/health", timeout=4).read()
-                    loaded = (str(mid)=="ace-step")
+                    loaded = True
                 except Exception:
                     pass
             present = True
@@ -557,10 +579,14 @@ def model_entries(srv):
             "alias_of": it.get("alias_of") or "",
             "object": "model",
             "created": 0,
-            "owned_by": "mlx-serve",
+            "owned_by": "mlx-studio",
             # 闭源 行 里 还有 alias (另 一 个 名字) 与 error (装载 失败 原因)
             "alias": it.get("alias", it.get("id")),
             "name": it.get("name", it.get("id")),
+            # 同一 家族 的 变体 (比如 ACE 的 0.6B / 1.7B 排曲 LM) —— 前端 下拉 里
+            # 用 optgroup 分 组, 让 人 看得 出 它们 是 一个 引擎 的 两 个 变体.
+            "group": it.get("group"),
+            "variant": it.get("variant"),
             "loaded": loaded,
             # 我们 多 一个 absent 态 (未 下 载); 闭源 只 有 ready/unloaded/remote
             "state": "loaded" if loaded else ("ready" if present else "absent"),
@@ -1790,19 +1816,19 @@ def ollama_unsupported(srv, h, p):
     """闭源 对 没 做 的 Ollama 端点 回 501.
 
     闭源 二进制 里 的 原文:
-      "this Ollama endpoint is not supported by mlx-serve; manage models via
+      "this Ollama endpoint is not supported by mlx-studio; manage models via
        /v1/load-model, /api/pull, or the MLX Core app"
     日志 行 是 " -> 501 (unsupported ollama endpoint)". 两个 线索 都 带上,
     壳 的 字符串 匹配 (无论 匹配 哪 一个) 都 能 命中.
     """
     err(h, 501,
         "unsupported ollama endpoint (%s): this Ollama endpoint is not supported "
-        "by mlx-serve; manage models via /v1/load-model, /api/pull, or the MLX Core app" % p,
+        "by mlx-studio; manage models via /v1/load-model, /api/pull, or the MLX Studio app" % p,
         typ="server_error")
 
 
 def ollama_version(srv, h):
-    h._j({"version": "our-own kernel (mlx-serve interface compatible)"})
+    h._j({"version": "our-own kernel (MLX Studio)"})
 
 
 # ============================================================ 媒体 (原版 契约)
@@ -2092,7 +2118,12 @@ def _palette_tint(refs_b64, path):
 
 
 def _media_stream2(h, work, progress=None):
-    """带 进度 回调 的 流式 形态: work(emit) -> emit({stage, step, total, preview?})."""
+    """带 进度 回调 的 流式 形态: work(emit) -> emit({stage, step, total, preview?}).
+
+    work 也 可能 是 **零参** 的 (work()) —— 出图 / 语音 / 音效 这 三个 入口 一直 是 这么 写的.
+    之前 这里 一刀切 调 work(emit) -> TypeError: work() takes 0 positional arguments but 1 was given
+    -> 那 三 个 接口 的 stream:true 必 坏. 现在 按 签名 判断.
+    """
     sse_start(h)
     sse(h, {"type": "progress", "stage": "start", "step": 0, "total": 0})
 
@@ -2100,14 +2131,26 @@ def _media_stream2(h, work, progress=None):
         sse(h, dict({"type": "progress"}, **(obj or {})))
 
     try:
-        body = work(emit)
+        body = _call_work(work, emit)
     except Exception as e:
         sse(h, {"type": "error", "message": str(e)})
         return
     sse(h, dict({"type": "complete"}, **body))
 
 
+def _call_work(work, emit):
+    """work 要 emit (work(emit)) 还是 不要 (work()) —— 按 签名 决定, 不 一刀切."""
+    try:
+        import inspect
+        params = inspect.signature(work).parameters.values()
+        wants = any(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
+    except Exception:
+        wants = True
+    return work(emit) if wants else work()
+
+
 def images_generations(srv, h, b):
+    _t0 = time.time()
     prompt = b.get("prompt") or ""
     if not prompt:
         err(h, 400, "missing 'prompt'", param="prompt")
@@ -2201,7 +2244,10 @@ def images_generations(srv, h, b):
             # 真 的 条件 生成 管线: SDEdit 编辑 / 真 CFG / 参考图 加权 / 透明 通道
             need_adv = bool(src_pil) or bool(ref_pils) or bool(negative_prompt) \
                 or gscale > 1.0 or transparent
-            if need_adv and hasattr(eng, "generate_advanced"):
+            # ⚠ 只 看 hasattr 不够 —— mflux 的 generate_advanced 是 个 占位 桩
+            #   (直接 调 会 NotImplementedError → 500). 要 看 引擎 自己 说 支持不支持.
+            if need_adv and getattr(eng, "SUPPORTS_ADVANCED", True) \
+                    and hasattr(eng, "generate_advanced"):
                 cw = 0.0
                 color_src = None
                 if mode == "variation" and src_pil is not None:
@@ -2237,8 +2283,11 @@ def images_generations(srv, h, b):
             if resp_fmt == "b64_json" or b.get("b64"):
                 item["b64_json"] = b64_file(out)
             data.append(item)
-        return {"created": int(time.time()), "data": data, "model": model,
-                "applied": {"size": "%dx%d" % (w, hh), "steps": steps, "seed": seed,
+        # 出歌 / 出图 / 出片 统一 的 返回 形状 (gen_contract.py) —— OpenAI 的 字段 全 保留
+        import gen_contract as GC
+        return GC.envelope("image", engine=model, model=model, data=data,
+                created=int(time.time()), sec=round(time.time() - _t0, 2),
+                applied={"size": "%dx%d" % (w, hh), "steps": steps, "seed": seed,
                             "mode": mode or "text2image",
                             "strength": strength if (mode or src_b64 or refs) else None,
                             "guidance_scale": guidance_scale,
@@ -2246,7 +2295,7 @@ def images_generations(srv, h, b):
                             "negative_prompt": negative_prompt or None,
                             "transparent": transparent or None,
                             "cond_weights": cond_weights or None,
-                            "ref_images": len(refs)}}
+                            "ref_images": len(refs)})
 
     if b.get("stream"):
         def swork():
@@ -2346,7 +2395,8 @@ def images_edits(srv, h, b):
                 extra_pils.append(load_image_any(it))
             except Exception:
                 pass
-        if img_eng is not None and hasattr(img_eng, "generate_advanced"):
+        if img_eng is not None and getattr(img_eng, "SUPPORTS_ADVANCED", True) \
+                and hasattr(img_eng, "generate_advanced"):
             # 真 的 扩散 编辑: VAE 编码 原图 -> 按 strength 加噪 -> 从 对应 时间步 继续 去噪
             out = outputs.path_for("image","mx_edit","png")
             srv.mlx.call(img_eng.generate_advanced,
@@ -2594,12 +2644,27 @@ def audio_music(srv, h, b):
     if seed is None:
         seed = int(time.time()) % 4294967296
     eff_prompt = prompt
+    # 人声 (男声/女声/对唱) + 人声 语言 —— 补进 提示词 (Music3 只 看 提示词;
+    # ACE 有 vocal_language 参数 但 没 性别 参数, 所以 两边 都 靠 提示词).
+    try:
+        import music_workbench as _MW
+        eff_prompt = _MW.augment_prompt(eff_prompt, b.get("vocal_type"), lang)
+    except Exception:
+        pass
     if bpm:
-        eff_prompt = "%s, %d bpm" % (prompt, int(bpm))
+        eff_prompt = "%s, %d bpm" % (eff_prompt, int(bpm))
     if keyscale:
         eff_prompt = "%s, key %s" % (eff_prompt, keyscale)
     if timesig:
-        eff_prompt = "%s, %s/4" % (eff_prompt, timesig)
+        # 拍号 是 「分子/分母」 (4/4、6/8 …) —— 以前 一律 按 /4 拼, 选 "6" 会 变 "6/4".
+        _ts = ""
+        try:
+            import music_workbench as _MW
+            _ts = _MW.timesig_phrase(timesig)
+        except Exception:
+            _ts = ""
+        if _ts:
+            eff_prompt = "%s, %s" % (eff_prompt, _ts)
     if instrumental:
         lyrics = ""
     dur_info = None
@@ -2622,6 +2687,10 @@ def audio_music(srv, h, b):
                 mp = {"prompt": prompt, "lyrics": lyrics, "instrumental": instrumental,
                       "duration_seconds": sec, "seed": seed, "steps": steps,
                       "vocal_language": lang}
+                if b.get("vocal_type"):
+                    mp["vocal_type"] = b["vocal_type"]
+                if b.get("structure") is not None:
+                    mp["structure"] = bool(b.get("structure"))
                 if auto:
                     mp["duration_auto"] = True
                 if bpm: mp["bpm"] = int(bpm)
@@ -2634,18 +2703,29 @@ def audio_music(srv, h, b):
                         srv.gen_count += 1
                     mpath = mr["path"]
                     srv.record_library("audio", mpath, model, prompt)
-                    return {"data": [{"b64_json": b64_file(mpath),
-                                      "url": out_url(h, mpath),
-                                      "duration": float(mr.get("duration") or sec)}],
-                            "sec": mr.get("sec"), "engine": "mlx",
-                            "applied": {"duration_seconds": sec, "seed": seed,
-                                        "duration_auto": auto or None,
-                                        "duration_reason": dur_reason or None,
-                                        "instrumental": instrumental or None,
-                                        "bpm": bpm, "keyscale": keyscale,
-                                        "timesignature": timesig,
-                                        "vocal_language": lang,
-                                        "task": task, "cot": cot}}
+                    # 出歌 / 出图 / 出片 统一 的 返回 形状 (gen_contract.py)
+                    import gen_contract as GC
+                    _ap = {"duration_seconds": sec, "seed": seed,
+                           "duration_auto": auto or None,
+                           "duration_reason": dur_reason or None,
+                           "instrumental": instrumental or None,
+                           "bpm": bpm, "keyscale": keyscale,
+                           "timesignature": timesig,
+                           "vocal_language": lang,
+                           "vocal_type": b.get("vocal_type"),
+                           "task": task, "cot": cot,
+                           "prompt": prompt}
+                    if model: _ap["model"] = model
+                    _ap = {k: v for k, v in _ap.items() if v not in (None, "", 0, False)}
+                    return GC.envelope("music",
+                            data=[{"b64_json": b64_file(mpath),
+                                   "url": out_url(h, mpath),
+                                   "duration": float(mr.get("duration") or sec)}],
+                            engine=mr.get("engine") or "mlx", model=model,
+                            sec=mr.get("sec"), applied=_ap,
+                            title=(b.get("title") or ""),
+                            duration=float(mr.get("duration") or sec),
+                            duration_auto=auto, duration_reason=dur_reason or "")
         except Exception:
             pass  # MLX 挂 了 -> 走 下面 的 ACE-Step
         r = srv._music(eff_prompt, sec, lyrics=lyrics, lang=lang, seed=seed,
@@ -2925,7 +3005,15 @@ def video_generations(srv, h, b):
                               "ref_videos": len(ref_videos),
                               "ref_audios": len(ref_audios),
                               "ref_image_size": ref_image_size}
-        return payload
+        # 出歌 / 出图 / 出片 统一 的 返回 形状 (gen_contract.py) —— 旧 字段 全 保留
+        import gen_contract as GC
+        _env = GC.envelope("video", engine=model, model=model, sec=r.get("sec"),
+                           data=[{"url": payload.get("url"), "b64_json": None}],
+                           applied=payload.get("applied"))
+        for _k, _v in payload.items():
+            if _k not in _env:
+                _env[_k] = _v
+        return _env
 
     if b.get("stream"):
         _media_stream(h, work)
@@ -3525,6 +3613,18 @@ def handle(srv, h, method, path, query, body):
             return True
         if p == "/v1/models/rescan":
             try:
+                # ⚠ 之前 忽略 了 请求里 的 "dir" —— 界面 「重扫」 想 加 一个 新 的 模型目录,
+                #   后端 却 永远 只 扫 启动参数 里 的 那几个, 于是 新目录 扫 不 出来.
+                _dir = str((body.get("dir") or "")).strip()
+                if _dir:
+                    _d = os.path.abspath(os.path.expanduser(_dir))
+                    if not os.path.isdir(_d):
+                        err(h, 400, "目录 不 在: %s" % _dir, param="dir")
+                        return True
+                    _md = list(getattr(srv, "model_dirs", None) or [])
+                    if _d not in _md:
+                        _md.append(_d)
+                        srv.model_dirs = _md
                 srv.scan_model_dirs()
             except Exception as e:
                 err(h, 500, "rescan failed: %s" % e, typ="server_error")

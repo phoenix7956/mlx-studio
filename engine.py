@@ -1,4 +1,4 @@
-"""我们 自己 的 mlx_server 推理 引擎 — Apple MLX 本体 + 开源 port, 不 碰 闭源.
+"""我们 自己 的 mlx_studio 推理 引擎 — Apple MLX 本体 + 开源 port, 不 碰 闭源.
 会 话 内 DiT(4bit 25G) 常 驻; 出 片 时 调 port 的 pipeline (临 时 载 TE/VAE), 出 完 卸.
 峰 值 只 在 出 片 那 几 分 钟, 不 是 长 时 驻 留 87G."""
 import os, sys, time, gc
@@ -9,7 +9,7 @@ except Exception:
     import mlx_paths
 # 内 核 一 份, 机 器 无 关 — 默 认 走 我 们 共 用 的 ~\.ours 布 局 (两台机 都 有 这 条 路).
 # 本 机 开 发 覆 盖: H3M_PORT_DIR / H3M_MLX_ROOT / H3M_QUANT_DIR (指 到 本 机 权 重 路 径).
-PORT = os.environ.get("H3M_PORT_DIR", os.path.expanduser("~/.ours/rea-ours/_vendor/minimax-h3_mlx_src"))
+PORT = os.environ.get("H3M_PORT_DIR", os.path.expanduser("~/.ours/vendor/minimax-h3_mlx_src"))
 if PORT not in sys.path: sys.path.insert(0, PORT)
 MLX_ROOT = os.environ.get("H3M_MLX_ROOT", mlx_paths.model_dir("MiniMax", "MiniMax-H3", "FL2VA"))
 QUANT_DIR = os.environ.get("H3M_QUANT_DIR", mlx_paths.quant_dir("h3-mlx-4bit"))

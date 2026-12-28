@@ -28,10 +28,10 @@ def main():
                            "sec": P["sec"], "steps": P["steps"], "resume": P["resume"],
                            "cooldown": float(P.get("cooldown", 180))})
     # 1. 写 远端 节点 batch_params.json (单 引 号 包 echo, json 里 只 有 双 引 号, 不 冲 突)
-    subprocess.run(SSH + ["mkdir -p ~/.ours/mlx_server && echo '" + node_json + "' > ~/.ours/mlx_server/batch_params.json"],
+    subprocess.run(SSH + ["mkdir -p ~/.ours/mlx_studio && echo '" + node_json + "' > ~/.ours/mlx_studio/batch_params.json"],
                    capture_output=True, text=True, shell=False)
     # 2. 启 后 台 run_full.py (续 跑 读 done.json, 跳 已 出)
-    subprocess.run(SSH + ["nohup python3 ~/.ours/mlx_server/run_full.py > /tmp/full_mv.log 2>&1 &"],
+    subprocess.run(SSH + ["nohup python3 ~/.ours/mlx_studio/run_full.py > /tmp/full_mv.log 2>&1 &"],
                    capture_output=True, text=True, shell=False)
     # 3. 起 本 机 watch_batch.sh (盯 跑 批 结 束 -> pull_and_merge 拉 回 合 并 -> AUTO_DONE)
     _WATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "watch_batch.sh")

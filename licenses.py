@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import os
 
-# 协议 原文 候选 路径 —— 相对 "运行时 根目录" (装完 是 ~/.ours/mlx_server)
+# 协议 原文 候选 路径 —— 相对 "运行时 根目录" (装完 是 ~/.ours/mlx_studio)
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOTS = [
     _HERE,
     os.path.join(_HERE, "vendor"),
-    os.path.expanduser("~/.ours/mlx_server"),
-    os.path.expanduser("~/.ours/mlx_server/vendor"),
+    os.path.expanduser("~/.ours/mlx_studio"),
+    os.path.expanduser("~/.ours/mlx_studio/vendor"),
     os.path.expanduser("~/.ours/vendor"),
 ]
 
@@ -62,7 +62,7 @@ DOCS = [
             "唯一要求：保留版权声明 + 许可原文（§4），并随分发附带 NOTICE。",
             "商标不在授权范围内：「MLX Studio」名称与 Logo 归项目方所有。",
         ],
-        aliases=["内置 (本项目 Apache-2.0)", "内置"],
+        aliases=["内置 (本项目 MIT)", "内置"],
     ),
     _d(
         key="minimax-h3",
@@ -88,7 +88,7 @@ DOCS = [
             "**免除担保**：模型与输出「AS IS」提供，无任何担保（§VII.2）。",
             "适用**香港法**，争议由**香港法院**专属管辖（§IX）。",
         ],
-        aliases=["MiniMax H3 社区许可", "MiniMax H3 Image 社区许可", "minimax-h3-community"],
+        aliases=["MiniMax H3 社区许可", "minimax-h3-community"],
     ),
     _d(
         key="krea-2",

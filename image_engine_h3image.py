@@ -43,25 +43,26 @@ TE_SOURCE_DIR = os.path.join(MODEL_DIR, "text_encoder")
 VAE_FILE = os.path.join(MODEL_DIR, "vae", "diffusion_pytorch_model.safetensors")
 VAE_CONFIG = os.path.join(MODEL_DIR, "vae", "config.json")
 
-def _remote_host() -> str:
-    """远端 出图机 的 "user@host" —— 不 写死 任何 机器.
+def _remote_target():
+    """远端 节点 (user@host) —— 环境变量 优先, 再 读 节点 配置 (~/.ours/node.json).
 
-    先 看 H3IMAGE_REMOTE; 没 有 就 复用 remote_node 的「第二台机」配置
-    (REMOTE_SSH_TARGET / ~/.ours/node.json). 都 没 配 就 返回 "".
+    ⚠ 默认 **空**: 源码 里 不 该 写死 某台 机器 的 地址 / 用户名 ——
+      换 台 机器 装 就 会 打 到 别人 家 去. 没 配置 就 老实 走 本机.
     """
-    host = (os.environ.get("H3IMAGE_REMOTE") or "").strip()
-    if host:
-        return host
+    t = (os.environ.get("H3IMAGE_REMOTE") or "").strip()
+    if t:
+        return t
     try:
         import remote_node
-        return remote_node.target()
+        return (remote_node.target() or "").strip()
     except Exception:
         return ""
 
 
-REMOTE_HOST = _remote_host()
+REMOTE_HOST = _remote_target()
+# 远端 那 台 机器 上 的 路径 —— 用 ~ 让 远端 的 shell 自己 展开 (不 写死 谁 的 家目录)
 REMOTE_PY = os.environ.get("H3IMAGE_REMOTE_PY", "~/.venvs/h3m3/bin/python")
-REMOTE_CLI = os.environ.get("H3IMAGE_REMOTE_CLI", "~/.ours/mlx_server/h3image_cli.py")
+REMOTE_CLI = os.environ.get("H3IMAGE_REMOTE_CLI", "~/.ours/mlx_studio/h3image_cli.py")
 
 # 原生 ~16MP (4096x4096) 的 尺寸 规则: 两边 32 的倍数, 面积 16.78MP
 NATIVE_AREA = 4096 * 4096
@@ -127,6 +128,7 @@ def _have_ours(quant_dir: str | None = None) -> bool:
 
 
 class H3ImageEngine:
+    SUPPORTS_ADVANCED = True   # H3-Image 支持 参考图 / 编辑
     """H3-Image 出图. 4bit 权重 常驻 (18G DiT + 15G 文字塔), 出图 完 不 卸."""
 
     model_id = MODEL_ID
@@ -257,9 +259,8 @@ class H3ImageEngine:
         参考图 要 先 scp 过去 (远端 那边 读 不 到 本地 文件).
         """
         if not REMOTE_HOST:
-            raise RuntimeError(
-                "H3-Image 远端 没 配置 —— 设 H3IMAGE_REMOTE=user@host"
-                " (或 REMOTE_SSH_TARGET / ~/.ours/node.json)")
+            raise RuntimeError("没 配置 远端 节点 (H3IMAGE_REMOTE 或 ~/.ours/node.json) —— "
+                               "本机 没 H3-Image 权重, 出 不 了 图.")
         gen_w, gen_h, out_w, out_h = plan_size(width, height)
         remote_png = "/tmp/h3image_%d.png" % int(time.time() * 1000)
         bits = "6"          # 默认 = 甜点 档 (跟 QUANT_DIR 一致)
@@ -342,6 +343,7 @@ def _save_refs(references) -> list:
         return []
     import tempfile
 
+    from PIL import Image
 
     out = []
     for i, ref in enumerate(references):

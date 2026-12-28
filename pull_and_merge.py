@@ -30,11 +30,11 @@ def _ffmpeg():
 SSH = ["ssh","-o","ConnectTimeout=10",_target() or "user@localhost"]
 FFMPEG = _ffmpeg()
 BASE = os.path.expanduser(os.environ.get(
-    "MV_BASE", "~/Desktop/rea/soak-results/mlxserve/mv_mp4"))
+    "MV_BASE", "~/Desktop/rea/soak-results/mlxstudio/mv_mp4"))
 OUT_DIR = os.path.expanduser(os.environ.get(
-    "MV_OUT", "~/Desktop/rea/soak-results/mlxserve"))
+    "MV_OUT", "~/Desktop/rea/soak-results/mlxstudio"))
 def node_read_done():
-    out = subprocess.run(SSH + ["cat","~/.ours/mlx_server/done.json"],
+    out = subprocess.run(SSH + ["cat","~/.ours/mlx_studio/done.json"],
                          capture_output=True, text=True, check=True).stdout
     d = json.loads(out)
     return d if isinstance(d,dict) else {}
