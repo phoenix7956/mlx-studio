@@ -66,6 +66,12 @@ def _mm3_service_path():
 MM3_SERVICE = _mm3_service_path()
 MM3_SONGS_DIR = os.environ.get("MM3_SONGS", os.path.join(HOME_DIR, ".ours/music3-songs"))
 
+# — ACE Music V1 Flash — 官方 acemusic CLI 的 MLX 后端, 走 它 自己的 本地 service.
+ACEMUSIC_BIN = os.environ.get("ACEMUSIC_BIN", os.path.join(HOME_DIR, ".local/bin/acemusic"))
+ACEMUSIC_DIR = os.environ.get("ACEMUSIC_DIR", os.path.join(HOME_DIR, ".local/share/acemusic"))
+ACEMUSIC_SONGS_DIR = os.environ.get("ACEMUSIC_SONGS", os.path.join(HOME_DIR, ".ours/acemusic-songs"))
+ACEMUSIC_BRIDGE = os.path.join(SELF_DIR, "engines", "acemusic_engine_service.py")
+
 # 30 分钟 没 用 就 自动 卸载 (跟 用户 要 的 "模型 30 分钟 没 用 就 自动 卸载" 一致)
 IDLE_UNLOAD_SECONDS = int(os.environ.get("ACE_MLX_IDLE_SECONDS", "1800"))
 # 起 引擎 要 多久 (模型 加载 ~22 秒 + 首次 编译)
@@ -109,6 +115,15 @@ def _mm3_available():
     return (os.path.isfile(os.path.join(MM3_DIR, "config.json"))
             and os.path.isfile(MM3_PYTHON)
             and os.path.isfile(MM3_SERVICE))
+
+
+def _acemusic_available():
+    """ACE Music V1 Flash 的 CLI / 桥 / 4-bit MLX 权重 都 在."""
+    return (os.path.isfile(ACEMUSIC_BIN)
+            and os.path.isfile(ACEMUSIC_BRIDGE)
+            and os.path.isdir(os.path.join(ACEMUSIC_DIR, "models", "lm-mlx-4bit"))
+            and os.path.isdir(os.path.join(ACEMUSIC_DIR, "models", "dit"))
+            and os.path.isdir(os.path.join(ACEMUSIC_DIR, "models", "decoder")))
 
 
 ENGINES = {
@@ -182,6 +197,17 @@ ENGINES = {
         "cmd": lambda: [MM3_PYTHON, MM3_SERVICE, "--model", MM3_DIR, "--out", MM3_SONGS_DIR],
         "songs": lambda: MM3_SONGS_DIR,
         "available": _mm3_available,
+    },
+    "ours/ace-music-v1-flash-mlx": {
+        "id": "ours/ace-music-v1-flash-mlx",
+        "name": "ACE Music V1 Flash (MLX · 13.2B)",
+        "kind": "acemusic",
+        "python": lambda: sys.executable,
+        "cwd": lambda: SELF_DIR,
+        "env": lambda: {"ACEMUSIC_BIN": ACEMUSIC_BIN, "ACEMUSIC_SONGS": ACEMUSIC_SONGS_DIR},
+        "cmd": lambda: [sys.executable, ACEMUSIC_BRIDGE],
+        "songs": lambda: ACEMUSIC_SONGS_DIR,
+        "available": _acemusic_available,
     },
 }
 

@@ -149,6 +149,23 @@
       "dl_script": "tools/fetch_minimax_music3.py"
     },
     {
+      "id": "ours/ace-music-v1-flash-mlx",
+      "group": "ACE Music V1 Flash (官方 CLI · MLX)",
+      "variant": "ACE Music V1 Flash · 4-bit MLX 后端",
+      "name": "ACE Music V1 Flash (MLX · 13.2B)",
+      "cap": "music",
+      "engine": "官方 acemusic CLI (MLX 4-bit 语言模型), 走 它 自己的 本地 service",
+      "license": "ACE Music 官方 许可 (见 模型 自带 LICENSE)",
+      "license_spdx": "other",
+      "license_free": true,
+      "size": "~13.2B (4-bit)",
+      "local": "~/.local/share/acemusic/models",
+      "downloadable": false,
+      "pull": "",
+      "note": "官方 acemusic CLI 的 MLX 后端 (4-bit LM + DiT + decoder). 权重 在 ~/.local/share/acemusic/models/ (lm-mlx-4bit · dit · decoder 三件 都 在 才 出 这个 引擎). CLI 在 ~/.local/bin/acemusic. 只 在 装了 它 的 机器 上 显示.",
+      "dl_script": ""
+    },
+    {
       "id": "ace-step",
       "hidden": true,
       "alias_of": "ours/ace-step-v15-turbo-mlx",
