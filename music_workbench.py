@@ -477,6 +477,27 @@ def _stage_audio(path, title=""):
     except Exception:
         return path
 
+def _plan_to_natural(plan):
+    """「段落: 人声」 结构化 -> **自然语言** (通用 LLM 读得懂).
+
+    原来 只 喂 结构化 ("Chorus: male vocal, choir vocals") —— ACE-Step 的 5Hz LM
+    训练时 见过 这种 metadata, 认; 但 ace-music / Music3 是 **通用 LLM**,
+    读 不懂 半结构化 列表 -> 人声 锁不住 (老板 12-31 报的).
+    acemusic 的 description 参数 说明 明确 写 着 "Style, instruments, mood, **voice**
+    and tempo" —— 自然语言 它 认.
+    """
+    buckets = {}
+    for item in (plan or "").split(";"):
+        item = item.strip()
+        if not item or ":" not in item:
+            continue
+        sec, desc = item.split(":", 1)
+        sec, desc = sec.strip(), desc.strip()
+        if sec and desc:
+            buckets.setdefault(desc, []).append(sec)
+    return "; ".join("%s in %s" % (d, " and ".join(s)) for d, s in buckets.items())
+
+
 def _dur_reason(info):
     """时长 依据 -> 一句 人话 (界面 显示 「自动 为什么 是 这个 时长」)"""
     if not info:
@@ -609,7 +630,12 @@ def generate(payload, out_dir=None, timeout=1200):
     prompt = augment_prompt(prompt, payload.get("vocal_type"), vlang)
     # 段落 人声计划 (从 标签 来) —— DiT 真正 吃 的 是 提示词, 标签 的 信息 要 落到 这儿.
     if vocal_plan:
-        prompt = (prompt + ". Vocal plan: " + vocal_plan) if prompt else vocal_plan
+        # 自然语言 + 结构化 两份 都 给 ——
+        #   自然语言: ace-music / Music3 这 类 通用 LLM 认 (它 读 不懂 半结构化 列表);
+        #   结构化:   ACE-Step 的 5Hz LM 训练时 见过, 认.
+        _plan_nl = _plan_to_natural(vocal_plan)
+        _plan_bits = [b for b in (_plan_nl, "Vocal plan: " + vocal_plan) if b]
+        prompt = (prompt + ". " + ". ".join(_plan_bits)) if prompt else ". ".join(_plan_bits)
     if _roman_plan:
         prompt = (prompt + ". " + _roman_plan) if prompt else _roman_plan
     # 拍号 —— 也 写进 提示词 (我们 自研 的 引擎 只 看 提示词, 没有 单独 的 拍号 参数).
