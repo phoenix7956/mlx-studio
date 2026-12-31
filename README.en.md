@@ -18,7 +18,7 @@ Clean-room implementation. No closed-source app required. Apache-2.0 licensed, c
 **Get a first result quickly**: download the installer, open the Models page, download a lightweight image or chat model, then submit one prompt from the matching generation page. Output lands in `~/Documents/MLX Studio 输出/`.
 
 - Requirements: **macOS on Apple Silicon**. Larger unified memory helps for video; smaller machines get automatically tightened thresholds.
-- Writing lyrics: section tags, voice assignment (`｜`) and production notes (`()`) — the full standard is **[docs/歌词写作规范.md](docs/歌词写作规范.md)**. Follow it and the structure holds, with no words dropped.
+- Writing lyrics: section tags, voice assignment (`｜`) and production notes (`()`) — the standard format is **[docs/歌词标准格式.md](docs/歌词标准格式.md)**. Follow it and the structure holds, with no words dropped.
 - Commercial use: the code is Apache-2.0, but model weights carry their own licences. Check **[Commercial compliance](docs/商用合规.md)** before shipping commercial work.
 - Feedback: open an [issue](https://github.com/phoenix7956/mlx-studio/issues) with your machine setup, what you ran, and what happened.
 
