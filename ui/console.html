@@ -5541,6 +5541,7 @@ function bindMusicCreate() {
       rows.map(r => '<tr><td><code>[' + r[0] + ']</code></td><td>' + r[1] + '</td><td>' + r[2] + '</td></tr>').join('') + '</table>';
     menu.innerHTML =
       '<div class="mus-guide-head">标记 说「这段是什么」，括号 说「这段怎么演」；行数均衡，引擎 才分得匀。</div>' +
+      '<div class="mus-guide-copy"><button type="button" class="chip" id="mus-guide-copy">复制 完整规范 (贴给 AI / 新人)</button></div>' +
       sec('标准写法 · 照 这一份 写', '<div class="mus-guide-skel">' +
         '<b>[Intro]</b>　　　 留空　　　　　· 可标 (乐器)　　 器乐前奏<br>' +
         '<b>[Verse 1]</b>　　 4~6 行　　　　　　　　　　　 叙事，讲故事<br>' +
@@ -5598,6 +5599,55 @@ function bindMusicCreate() {
       e.stopPropagation();
       const open = menu.hidden; menu.hidden = !open;
       btn.setAttribute('aria-expanded', String(open));
+    };
+    // 复制 完整规范 —— 一段 自包含 的 文字, 直接 贴给 AI / 新人 就 能 照着 写
+    const copyBtn = $('#mus-guide-copy');
+    if (copyBtn) copyBtn.onclick = async (e) => {
+      e.stopPropagation();
+      const TXT = [
+        '写歌请严格按下面这份结构，段落标签只用英文、单独占一行、行数按标注来：',
+        '',
+        '[Intro]        留空               （要指定乐器就在下一行写括号）',
+        '[Verse 1]      4~6 行',
+        '[Pre-Chorus]   2~4 行',
+        '[Chorus]       4~6 行             （可加 ｜谁唱 ｜唱法 ｜语言）',
+        '[Verse 2]      4~6 行',
+        '[Pre-Chorus]   2~4 行',
+        '[Chorus]       4~6 行             （词必须和第一个 Chorus 完全一样）',
+        '[Bridge]       4 行               （可加 ｜唱法）',
+        '[Chorus]       4~6 行',
+        '[Outro]        留空 或 2~4 行      （要指定乐器就在下一行写括号）',
+        '',
+        '① 段落标签 [Verse 1]：写在行首，单独一行。可用标签（只能英文）：',
+        '   intro 前奏 / verse 主歌 / pre-chorus 预副歌 / chorus 副歌 / hook 钩子 / refrain 叠句 / bridge 桥段 /',
+        '   instrumental 器乐段 / interlude 间奏 / break 停顿段 / drop 爆点段 / outro 尾奏',
+        '   intro instrumental interlude break drop outro 是器乐段，下面必须留空；其余是唱段，下面写词。',
+        '   不能写秒数（[outro 6s] 会被当歌词唱出来）、不能写词、不能用中文（[副歌] 引擎看不懂）。',
+        '',
+        '② 人声/唱法/语言 ｜：紧跟在标签后面，可叠多个词、空格分隔。例：[Chorus｜男女粤语和声对唱]',
+        '   谁唱：男声 女声 合唱 对唱 双人 男女 和声 童声 轻哼 哼唱 清唱 说唱',
+        '   唱法：低沉 沙哑 气声 温柔 清亮 空灵 磁性 高八度 低八度 真假声 耳语 呢喃 呐喊 转音 渐强 收声 怒唱 吟唱',
+        '   语言：粤语 国语 普通话 英文 英语 日语 韩语',
+        '   不在表里的词等于没写（引擎收不到）。粤语建议同时勾「转粤拼」。',
+        '',
+        '③ 制作说明 ()：写在段落里面（标签下一行），括号必须成对。',
+        '   例：[Chorus] 下一行 (full band, bright brass)；[Intro] 下一行 (soft guitar arpeggio, no drums)',
+        '   写乐器、编制、动态、唱法感觉，中英文都行。括号里的字不会被唱出来（实测过），放心写。',
+        '   括号没闭合 → 说明会被当歌词唱出来。',
+        '',
+        '另外四条硬规矩：',
+        '1. 副歌重复三次时，词必须一样 —— 引擎按标记认同一段旋律，每次改词就变成三段不同的歌。',
+        '2. 各段行数别差太远（最长 ≤ 最短 × 2）—— 词多的那段会被引擎挤，唱得飞快、漏词。',
+        '3. 同一个功能用同一个标记 —— 副歌每次都写 [chorus]，别混用 [hook]。',
+        '4. 粤语歌词勾「转粤拼」—— 引擎只吃粤拼，汉字它会自己转普通话拼音（国粤混唱 + 吃词）。',
+      ].join('\n');
+      try {
+        await navigator.clipboard.writeText(TXT);
+        copyBtn.textContent = '已 复制 ✓';
+        setTimeout(() => { copyBtn.textContent = '复制 完整规范 (贴给 AI / 新人)'; }, 1600);
+      } catch (err) {
+        copyBtn.textContent = '复制 失败 (用 docs/歌词写作规范.md)';
+      }
     };
   })();
   // —— 歌词 体检: 按 标准 标签 规范 检查 ——
