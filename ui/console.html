@@ -6024,6 +6024,7 @@ async function musicGenerate() {
       + (data.duration_reason ? '（' + data.duration_reason + '）' : '')
       + (data.lyric_language ? ' · 歌词语言 ' + data.lyric_language : '')
       + (data.yue_romanized ? ' · 已转粤拼' : '')
+      + (data.seed !== undefined && data.seed !== null ? ' · 种子 ' + data.seed : '')
       + (data.vocal_plan ? ' · 人声计划 ' + data.vocal_plan : '');
     state.musTracks.unshift({
       title: data.title || title || '未命名', url: item.url || '',

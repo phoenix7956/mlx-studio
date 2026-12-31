@@ -2380,6 +2380,10 @@ class H(BaseHTTPRequestHandler):
                     "b64_json": _b64_file(r.get("path")),
                     "duration": r.get("duration")}]
             _ap=GC.common(b); _ap.update(GC.modality_params("music", b))
+            # 种子 留空 时 我们 自己 随机 —— 把 **实际 用 的** 那个 传出去,
+            #   否则 用户 看不到 也就 无法 复刻 / 做 A/B (老板 12-31 的 卡点).
+            if r.get("seed") is not None:
+                _ap["seed"] = r["seed"]
             if r.get("lyrics_sent"):
                 _ap["lyrics_sent"] = r.get("lyrics_sent")     # 引擎 真正 收到 的 歌词 (粤语 = 粤拼)
             self._j(self._fix_urls(GC.envelope(

@@ -20,6 +20,7 @@ MLX Studio, 服务端 提供 三 组 端点, 前端 一 个 「音乐」 页 全
 """
 import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -713,6 +714,14 @@ def generate(payload, out_dir=None, timeout=1200):
             if _raw_f > max_dur:
                 dur_info = {"capped": "超过 引擎 上限 %d 秒, 已 按 上限" % int(max_dur)}
     seed = payload.get("seed")
+    # 种子 留空 = 随机 —— 但 **随机 出来 的 那个 值 必须 告诉 用户**,
+    #   否则 想 复刻/做 A/B 时 无从下手 (老板 12-31: 「完全一样, 两次 出 的 不一样」).
+    try:
+        seed = int(str(seed).strip()) if str(seed or "").strip() != "" else None
+    except (TypeError, ValueError):
+        seed = None
+    if seed is None:
+        seed = random.randint(0, 2 ** 31 - 1)
     title = (payload.get("title") or "").strip() or "未命名"
 
     if not prompt and not lyrics:
@@ -762,6 +771,7 @@ def generate(payload, out_dir=None, timeout=1200):
                             "engine": "mlx-ours", "title": title, "duration": dur,
                             "model": ours_model or _OURS.MODEL_ID, "note": msg,
                             "duration_auto": bool(auto), "duration_reason": _dur_reason(dur_info),
+                            "seed": seed,
                             "vocal_plan": vocal_plan, "lyric_language": vlang or "",
                             "yue_romanized": bool(roman_report and roman_report.get("ok")),
                             "roman_report": roman_report or {},
