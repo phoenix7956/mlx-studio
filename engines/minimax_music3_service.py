@@ -13,6 +13,7 @@ import argparse
 import datetime
 import json
 import os
+import random
 import sys
 import time
 import uuid
@@ -60,6 +61,33 @@ def main():
         emit(event="error", message="模型 加载 失败: %s" % e)
         return
 
+    # —— 条件 遵循 旋钮: 库 里 写死 在 config, 这里 改默认 + 可 env 覆盖 ——
+    # 默认 = G 组 (2026-12-07 AB 实验最优: 66 字发音命中 97.0%, 漏唱0 多唱0)
+    # 库原值 AR1.5 / AR_TOPK50 / TOP_K50 / DIT1.7 对应 F 组 92.4%
+    # MM3_AR_CFG / MM3_AR_CFG_TOPK / MM3_TOP_K / MM3_DIT_CFG 可覆盖
+    try:
+        import mlx_audio.music.models.minimax_music3 as mm3
+        from mlx_audio.music.models.minimax_music3 import ar as mm3_ar
+
+        def _num(name, cur, cast=float):
+            if name not in os.environ:
+                return cur
+            try:
+                return cast(os.environ[name])
+            except Exception:
+                return cur
+
+        mm3_ar.AR_CFG_SCALE = _num("MM3_AR_CFG", 3.0)
+        mm3_ar.AR_CFG_TOP_K = _num("MM3_AR_CFG_TOPK", 20, int)
+        mm3_ar.AR_SAMPLING_TOP_K = _num("MM3_TOP_K", 20, int)
+        mm3.DIT_CFG_SCALE = _num("MM3_DIT_CFG", 2.6)
+        print("[minimax-music3] knobs AR_CFG=%s AR_CFG_TOPK=%s TOP_K=%s DIT_CFG=%s"
+              % (mm3_ar.AR_CFG_SCALE, mm3_ar.AR_CFG_TOP_K,
+                 mm3_ar.AR_SAMPLING_TOP_K, mm3.DIT_CFG_SCALE),
+              file=sys.stderr, flush=True)
+    except Exception as _e:
+        print("[minimax-music3] knobs 跳过: %s" % _e, file=sys.stderr, flush=True)
+
     load_s = time.time() - t0
     emit(event="ready", load_s=round(load_s, 1))
     print("[minimax-music3] 加载 %0.1fs" % load_s, file=sys.stderr, flush=True)
@@ -101,7 +129,15 @@ def main():
         fmt = (opts.get("format") or "mp3").lower()
         steps = int(opts.get("steps") or 30)
         steps = max(1, min(30, steps))
-        seed = int(opts.get("seed") or 0)
+        # ⚠⚠ seed **没 给** 的 时候 千万别 用 0 ——
+        #   mlx_audio 的 Music3 里 seed=0 是 **固定 种子** (_run_flow 里 mx.random.seed(seed+7)),
+        #   所以 「不 传 seed」 = 每 次 都 出 **同一 首 歌** (2026-12-31 实测: 两次 md5 全 同).
+        #   这里 随机 一个 (跟 ACE-Step 那 条 路 一个 样), 并 记 进 song.json -> 还能 用 它 复现.
+        _seed_raw = opts.get("seed")
+        try:
+            seed = int(_seed_raw) if _seed_raw is not None else random.randint(0, 2 ** 32 - 1)
+        except (TypeError, ValueError):
+            seed = random.randint(0, 2 ** 32 - 1)
 
         d = song_dir(args.out, rid)
         emit(event="phase", id=rid, phase="render")
@@ -130,6 +166,7 @@ def main():
 
         with open(os.path.join(d, "song.json"), "w") as f:
             json.dump({"prompt": prompt, "lyrics": lyrics, "duration": dur,
+                       "steps": steps, "seed": seed,
                        "engine": "minimax-music3", "audio": os.path.basename(path),
                        "sample_rate": sr}, f, ensure_ascii=False, indent=2)
 
