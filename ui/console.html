@@ -5451,12 +5451,12 @@ function bindMusicCreate() {
       ['人声分配 (男/女/对唱)', '[Verse 1｜男声 粤语]\n[Pre 1｜女声 粤语]\n[Hook 1｜男女粤语和声对唱]\n[Verse 2｜女声 粤语]\n[Bridge｜男声 低沉沙哑 粤语]\n[Hook 2｜男女粤语和声对唱]\n[Outro｜双人轻哼收尾]', '粤语 记得 勾「转粤拼」'],
       ['纯器乐', '[Intro]\n[Instrumental]\n[Outro]', '器乐段 留空'],
     ];
-    const STD = { intro: 'inst', instrumental: 'inst', interlude: 'inst', break: 'inst',
-      drop: 'inst', outro: 'inst', verse: 'vocal', 'pre-chorus': 'vocal', chorus: 'vocal',
-      hook: 'vocal', refrain: 'vocal', bridge: 'vocal' };
+    const STD = { intro: 'inst', instrumental: 'inst', outro: 'inst',
+      verse: 'vocal', 'pre-chorus': 'vocal', chorus: 'vocal', hook: 'vocal',
+      refrain: 'vocal', bridge: 'vocal' };
     const CN2EN = { 前奏: 'intro', 主歌: 'verse', 副歌: 'chorus', 预副歌: 'pre-chorus',
-      桥段: 'bridge', 尾奏: 'outro', 间奏: 'interlude', 器乐: 'instrumental',
-      间奏段: 'interlude', 器乐段: 'instrumental', 叠句: 'refrain', 钩子: 'hook' };
+      桥段: 'bridge', 尾奏: 'outro', 器乐: 'instrumental',
+      器乐段: 'instrumental', 叠句: 'refrain', 钩子: 'hook' };
     const VOICE_OK = ['男声', '女声', '双人', '对唱', '男女', '和声', '合唱', '轻哼', '哼唱',
       '粤语', '国语', '普通话', '英文', '英语', '日语', '韩语', '低沉', '沙哑', '气声', '温柔',
       '清亮', '空灵', '磁性', '高八度', '低八度', '真假声', '耳语', '呢喃', '呐喊', '转音',
