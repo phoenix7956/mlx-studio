@@ -15,6 +15,12 @@ Clean-room implementation. No closed-source app required. Apache-2.0 licensed, c
 
 ---
 
+**Get a first result quickly**: download the installer, open the Models page, download a lightweight image or chat model, then submit one prompt from the matching generation page. Output lands in `~/Documents/MLX Studio 输出/`.
+
+- Requirements: **macOS on Apple Silicon**. Larger unified memory helps for video; smaller machines get automatically tightened thresholds.
+- Commercial use: the code is Apache-2.0, but model weights carry their own licences. Check **[Commercial compliance](docs/商用合规.md)** before shipping commercial work.
+- Feedback: open an [issue](https://github.com/phoenix7956/mlx-studio/issues) with your machine setup, what you ran, and what happened.
+
 ## Screens
 
 **Music workbench** — load/unload the song engine, style tags, lyric sections, plaza, works
@@ -64,6 +70,14 @@ Requires **macOS on Apple Silicon** (M-series).
 
 Grab the `.dmg` from [Releases](https://github.com/phoenix7956/mlx-studio/releases/latest) and
 drag it into Applications.
+
+For a first run:
+
+1. Open the app and go to the Models page.
+2. Start with a lightweight image or chat model; download video weights only if your machine has enough unified memory.
+3. Submit one prompt on the matching generation page, then open `~/Documents/MLX Studio 输出/` for the result.
+
+Hardware notes: any M-series Mac can install, but video/image generation is much safer on 32GB or more unified memory; 64/96GB machines are better for long video runs. Model sizes are shown on the Models page and are often tens of GB per weight.
 
 ### Option 2 — from source
 

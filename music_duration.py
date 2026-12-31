@@ -15,6 +15,7 @@ max_s 必须 是 **引擎 真 上限** —— 不能 悄悄 截断 (截断了 �
 返回 (秒数, 依据 dict). 依据 里 有 段落 数 / 行数 / 字数 / 词数 —— 界面 要 拿 它
 把 「为什么 是 这个 时长」 告诉 用户.
 """
+import math
 import re
 
 MIN_S = 10.0
@@ -60,10 +61,18 @@ BPM_FACTOR_MAX = 1.5
 # 没 填 BPM 时 的 假设 —— 2026-12-24 实测: 引擎 给 这 类 慢歌 自己 选 的 是 68~85 (中位 72),
 #   按 120 算 会 把 时长 给 少 40%, 结果 每 首 都 掉 尾巴. 所以 默认 按 75 算 (慢歌 安全).
 DEFAULT_BPM = 75.0
-# 每 行 换气, 每 段 过渡
+# 换气 的 时长 (每 换 一次 气), 每 段 过渡
 LINE_BREATH_S = 0.6
 SECTION_GAP_S = 1.0
 MIN_SECTION_S = 5.0
+# —— 换气 次数 按 **内容** 算, 不 看 折行 ——
+#   2026-12-31 老板 指出 的 最大 坑: 同样 的 歌词, 只要 折行 不一样,
+#   「自动时长」就 不一样 (以前 是 「每个 非空行 +0.6 秒」, 折 行 变 一 下,
+#   时长 就 差 好几 秒 —— 歌 唱 不 完 / 白 等 一 段 器乐).
+#   现在 只 看 **字 数 + 停顿 标点**: 折 行 怎么 改, 时长 都 一样.
+UNITS_PER_PHRASE = 8.0          # 唱 ~8 个 字/词 换 一次 气
+_PAUSE_RE = re.compile(r"[。！？!?…；;：:]")   # 句末 标点 -> 断 句
+_SOFT_PAUSE = "，,、"                          # 逗号 -> 半 次 换气
 # 中日文 字符
 _CJK = re.compile(r"[一-鿿぀-ヿ]")
 # 英文 单词
@@ -259,7 +268,7 @@ def bpm_from_prompt(prompt=""):
 
 
 def _text_stats(lines, tempo=1.0):
-    """一行 文字 的 唱 时长 + 字数/词数"""
+    """一行 文字 的 唱 时长 + 字数/词数 + 换气 次数"""
     text = " ".join(l for l in lines if l)
     cjk = len(_CJK.findall(text))
     syl = len(_SYLLABLE.findall(text))
@@ -268,9 +277,31 @@ def _text_stats(lines, tempo=1.0):
     words = max(0, words - syl)
     sec = (cjk / ZH_CHARS_PER_SEC + syl / ZH_CHARS_PER_SEC
            + words / EN_WORDS_PER_SEC) / max(0.1, tempo)
-    voiced = sum(1 for l in lines if l.strip())
-    sec += voiced * LINE_BREATH_S
-    return sec, cjk + syl, words
+    breaths = _breath_units(text)
+    sec += breaths * LINE_BREATH_S
+    return sec, cjk, syl, words, breaths
+
+
+def _breath_units(text):
+    """这段 词 要 换 几 次 气 —— 只 看 **字 和 停顿标点**, 不 看 折行.
+
+    · 句末 标点 (。！？!?…；;：:) 断 句 -> 每 句 至少 一次 换气;
+    · 逗号 (，,、) -> 半 次;
+    · 一 句 里 字 太多 -> 每 UNITS_PER_PHRASE 个 字/词 再 断 一 次.
+    """
+    total = 0.0
+    for chunk in _PAUSE_RE.split(text or ""):
+        soft = sum(chunk.count(c) for c in _SOFT_PAUSE)
+        body = chunk
+        for c in _SOFT_PAUSE:
+            body = body.replace(c, "")
+        syl = len(_SYLLABLE.findall(body))
+        words = max(0, len(_ENWORD.findall(body)) - syl)
+        n = len(_CJK.findall(body)) + syl + words
+        if n:
+            total += math.ceil(n / UNITS_PER_PHRASE)
+        total += soft * 0.5
+    return total
 
 
 def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
@@ -316,7 +347,9 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
         vocal_s = 0.0
         n_lines = 0
         n_cjk = 0
+        n_syl = 0
         n_words = 0
+        n_breaths = 0.0
         for sidx, (tag, lines) in enumerate(sections):
             kind, fixed = _tag_kind(tag)
             voiced = [l for l in lines if l.strip()]
@@ -330,12 +363,14 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
             elif not voiced:
                 continue          # 空 段落 (只有 标记) 不 算
             else:
-                sec, c, w = _text_stats(voiced, tempo)
+                sec, c, syl, w, br = _text_stats(voiced, tempo)
                 sec = max(MIN_SECTION_S, sec)
                 vocal_s += sec
                 n_lines += len(voiced)
                 n_cjk += c
+                n_syl += syl
                 n_words += w
+                n_breaths += br
             if kind == "inst" or (kind in ("intro", "outro") and not voiced):
                 slot = struct_agg.setdefault(kind, [0, sec])
                 slot[0] += 1
@@ -343,12 +378,18 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
         if total <= 0:
             return float(default_s), {"sections": len(sections), "lines": 0, "chars": 0,
                                       "words": 0, "lang": "-", "basis": "没 歌词, 用 默认"}
-        lang = "zh" if n_cjk >= max(1, n_words) else "en"
+        # 粤拼 音节 算 中文 侧 (它 是 一个 一个 的 唱音, 不是 英文单词)
+        lang = "en" if n_words > n_cjk + n_syl else "zh"
         base = {"sections": len(sections), "lines": n_lines, "chars": n_cjk,
-                "words": n_words, "lang": lang,
+                "syllables": n_syl, "words": n_words, "lang": lang,
+                # 换气 次数 —— 时长 按 它 算 (跟 折行 无关), 界面 让 用户 看 得 懂
+                "breaths": round(n_breaths, 1),
                 # 真正 唱 的 那 几 秒 —— 词 密不密 要 看 它, 不 是 看 总时长
                 "vocal_s": round(vocal_s, 1),
-                "basis": "%d 段 · %d 行 · %d 字" % (len(sections), n_lines, n_cjk)}
+                "basis": "%d 段 · %s · 换气 %d 次"
+                          % (len(sections),
+                             ("%d 词" % n_words) if lang == "en" else ("%d 字" % (n_cjk + n_syl)),
+                             round(n_breaths))}
         base["basis"] += " · 按 %d BPM" % int(round(float(bpm or DEFAULT_BPM)))
         base["bpm"] = int(round(float(bpm or DEFAULT_BPM)))
         base["bpm_source"] = bpm_source or "默认"
