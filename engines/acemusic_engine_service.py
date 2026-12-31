@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 
 _PROTO_FD = os.dup(1)
 os.dup2(2, 1)
@@ -78,7 +79,16 @@ def main():
             instrumental = opts.get("vocals") is False
             seed = opts.get("seed")
 
-            out = os.path.join(OUT_DIR, "%s.mp3" % (rid or int(time.time() * 1000)))
+            # 每 首 歌 一个 子目录 (跟 ACE-Step / Music3 一个 样) ——
+            #   ① 广场 「引擎产出」 只 扫 子目录 (扁平 的 扫 不到);
+            #   ② song.json 跟 mp3 放 一起, 输出目录 靠 它 复制 元信息.
+            _rid = rid or str(int(time.time() * 1000))
+            _dir = os.path.join(OUT_DIR, time.strftime("%Y%m%d-%H%M%S") + "-" + _rid[:8])
+            try:
+                os.makedirs(_dir, exist_ok=True)
+            except Exception:
+                pass
+            out = os.path.join(_dir, "%s.mp3" % _rid)
             args = ["run", prompt, "--duration", str(dur), "--json", "-o", out, "-q"]
             if lyrics and not instrumental:
                 args += ["--lyrics", lyrics]
@@ -106,6 +116,28 @@ def main():
             if not os.path.isfile(f):
                 emit(event="error", id=rid, message="acemusic produced no file: %s" % f)
                 continue
+            # 写 song.json —— 别的 引擎 都 写 (ACE-Step / Music3).
+            #   不 写 的 话: 输出目录 里 的 副本 没 元信息 (广场 里 没 提示词 / 没法 复刻).
+            try:
+                _meta = {
+                    "prompt": prompt,
+                    "lyrics": lyrics,
+                    "instrumental": bool(instrumental),
+                    "duration": float(j.get("seconds") or dur),
+                    "seed": seed if seed is not None else j.get("seed"),
+                    "engine": "ace-music-v1-flash",
+                    "lm_model": j.get("lm_model") or j.get("model") or "acemusic",
+                    "dit_model": j.get("dit_model") or "acemusic",
+                    "format": "mp3",
+                    "audio": os.path.basename(f),
+                    "created": datetime.now(timezone.utc).isoformat(),
+                    "render_s": round(time.time() - t1, 1),
+                }
+                _jp = os.path.join(os.path.dirname(f), "song.json")
+                with open(_jp, "w", encoding="utf-8") as _fh:
+                    json.dump(_meta, _fh, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
             emit(event="done", id=rid,
                  song={"dir": os.path.dirname(f), "audio": os.path.basename(f),
                        "duration": j.get("seconds") or dur,

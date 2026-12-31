@@ -920,6 +920,10 @@ def local_square(limit=200):
         for sub in os.listdir(d):
             sp = os.path.join(d, sub)
             if not os.path.isdir(sp):
+                # 引擎 目录 里 直接 躺着 的 mp3 (老 版本 的 ace-music 是 扁平 的,
+                #   没 子目录 也没 song.json) —— 列 出来, 标签 留空.
+                if sub.lower().endswith(AUDIO_EXT):
+                    add(sp, {}, mid, "引擎 产出")
                 continue
             meta = _read_json(os.path.join(sp, "song.json"))
             af = (meta.get("audio") or "").strip()
