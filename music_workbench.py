@@ -297,11 +297,14 @@ LOCAL_SONG_DIRS = [
      os.path.join(outputs.HOME, ".ours/ace-songs")),
     ("ours/minimax-music3-4bit", "MiniMax Music3",
      os.path.join(outputs.HOME, ".ours/music3-songs")),
+    ("ours/ace-music-v1-flash-mlx", "ACE Music V1 Flash",
+     os.path.join(outputs.HOME, ".ours/acemusic-songs")),
 ]
 
 MODEL_LABELS = {
     "ours/ace-step-v15-turbo-mlx": "ACE-Step 1.5",
     "ours/minimax-music3-4bit": "MiniMax Music3",
+    "ours/ace-music-v1-flash-mlx": "ACE Music V1 Flash",
 }
 
 _batch_jobs = {}
@@ -575,7 +578,8 @@ def generate(payload, out_dir=None, timeout=1200):
         # ⚠ 只 对 **ACE** 转 粤拼 —— Music3 原生 吃 汉字, 给 它 粤拼 等于 唱 乱码.
         _mdl = str(payload.get("model") or "").lower()
         _is_music3 = ("music3" in _mdl) or ("minimax" in _mdl)
-        if _vl == "yue" and not _is_music3 and payload.get("yue_romanize", True):
+        _is_acemusic = ("ace-music" in _mdl) or ("acemusic" in _mdl)
+        if _vl == "yue" and not _is_music3 and not _is_acemusic and payload.get("yue_romanize", True):
             try:
                 import yue_romanize as YR
                 if YR.available() and YR.has_han(lyrics):
