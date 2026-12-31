@@ -553,7 +553,20 @@ def generate(prompt, lyrics="", duration=60.0, instrumental=False,
     if instrumental:
         options["vocals"] = False
     if lyrics and lyrics.strip():
-        options["lyrics"] = lyrics.strip()
+        lyr = lyrics.strip()
+        # ⚠ 括号 里 的 制作说明 (乐器/编制) —— ace-music / Music3 这 两条 路 会 把 它
+        #   **当 歌词 唱出来** (实测 12-31: 「banana 香蕉」-> 唱成「阿娜娜」,
+        #   「一万八千」-> 唱成 乱码数字). 所以 这 两个 引擎: 剥 出来 改 进 提示词.
+        #   ACE-Step MLX 的 DiT 认得 括号 是 注释 (实测 不唱), 留着 反而 有用 —— 不 剥.
+        if sp.get("kind") in ("acemusic", "minimax"):
+            try:
+                import music_duration as MD
+                lyr, notes = MD.split_annotations(lyr)
+                if notes:
+                    prompt = (prompt + ", " + "; ".join(notes)).strip()
+            except Exception:
+                pass
+        options["lyrics"] = lyr.strip()
     if seed is not None:
         # 固定 seed -> 同一首歌可复现（引擎侧同时播种 5Hz LM 的全局随机源）
         options["seed"] = int(seed)

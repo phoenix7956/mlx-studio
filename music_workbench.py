@@ -129,6 +129,10 @@ _TAG_RE = re.compile(r"^\s*\[([^\]]{1,60})\]\s*$")
 def _canon_section(tag):
     """标签 -> 引擎 认 的 写法 ('[Verse 1]'); 认 不出 就 原样 返回 (去掉 非 ASCII)."""
     raw = tag.strip()
+    # ⚠ 剥 掉 标注 部分 —— 带 ｜的 标签 ([Verse 2｜男声 粤语]) 里
+    #   ｜后面 那 半 是 人声 标注 (调用方 另外 拎 走 了), 不是 段落名.
+    #   不 剥 的 话 「男声 粤语」会 粘 进 段落名 -> 引擎 认 不 出 这 段 结构.
+    raw = re.split(r"[｜|丨]", raw)[0].strip()
     m = re.search(r"^(.*?)[\s_-]*(\d{1,2})$", raw)
     base = (m.group(1) if m else raw).strip()
     num = m.group(2) if m else ""

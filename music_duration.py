@@ -43,7 +43,7 @@ _TAGS_ZH = {
 #   带 冒号:  Verse: / 副歌:
 # 而且 括号 里 的 词 必须 在 已知 名单 里 —— 否则 一 句 歌词 "[夜色沉进车窗]"
 # 会被 误 当 成 段落 标记.
-_SEC_BRACKET_RE = re.compile(r"^\s*[\[\(（]\s*([^\]\)）]{1,20}?)\s*[\]\)）]\s*$")
+_SEC_BRACKET_RE = re.compile(r"^\s*[\[\(（]\s*([^\]\)）]{1,60}?)\s*[\]\)）]\s*$")
 _SEC_COLON_RE = re.compile(r"^\s*([A-Za-z一-鿿][A-Za-z0-9 一-鿿_-]{0,18}?)\s*[:：]\s*$")
 # 唱 的 速度 (含 一点 拖腔) —— 中文流行 约 3.5~4 字/秒, 英文 约 3~4 词/秒
 ZH_CHARS_PER_SEC = 3.6
@@ -93,12 +93,35 @@ def strip_annotations(text):
     return _ANNOT_RE.sub(" ", text or "")
 
 
+def split_annotations(text):
+    """歌词 -> (去掉 括号 说明 的 歌词, 说明 列表).
+
+    ace-music / Music3 这两 条 路 是 通用 LLM + 声学模型, **不 认** 括号 是 注释 ——
+    实测 (2026-12-31): 括号 里 的 「banana 香蕉」 被 唱成 「阿娜娜」, 「一万八千」 被 唱成
+    乱码 数字. 所以 这 两个 引擎 要 把 说明 剥 出来 改 进 提示词, 不 留 在 歌词 里.
+    (ACE-Step MLX 的 DiT 认 得 这是 注释, 留着 反而 有用 —— 那条 路 不 用 剥.)
+    """
+    notes = []
+
+    def _grab(m):
+        s = m.group(0).strip()
+        s = s[1:-1].strip("()（） 　")
+        if s:
+            notes.append(s)
+        return " "
+
+    return _ANNOT_RE.sub(_grab, text or ""), notes
+
+
 def _split_sections(lyrics):
     """歌词 -> [(段落标记 或 None, [行, ...]), ...]"""
     out = []
     cur_tag, cur = None, []
     for raw in (lyrics or "").splitlines():
         line = raw.strip()
+        # 只 写 标注 (｜男声 粤语) 的 行 —— 是 给 引擎 看 的 说明, 不是 歌词
+        if line.startswith(("｜", "|", "丨")):
+            continue
         tag = _detect_tag(line)
         if tag is not None:
             if cur_tag is not None or cur:
@@ -116,7 +139,9 @@ def _detect_tag(line):
     line = (line or "").strip()
     m = _SEC_BRACKET_RE.match(line)
     if m:
-        cand = m.group(1).strip().lower()
+        # 方括号 里 带 ｜ 的 写法 ([Verse｜男声 粤语]) -> 只 取 段落名 那 一半,
+        # 后面 那 半 是 标注 (谁唱/怎么唱), 不是 名字.
+        cand = re.split(r"[｜|丨·/]", m.group(1).strip().lower())[0].strip()
         if _known_tag(cand):
             return cand
     m = _SEC_COLON_RE.match(line)
