@@ -5447,7 +5447,17 @@ function bindMusicCreate() {
       ['(acapella)', '无伴奏'],
       ['(fade out)', '渐弱收尾'],
       ['(half time, heavy drums)', '半速 · 重鼓'],
+      ['(choir unison, all voices)', '大合唱 · 全员同声'],
+      ['(male lead, female backing)', '男声主唱 · 女声和声'],
+      ['(call and response)', '一唱一和'],
+      ['(layered harmonies)', '多层和声'],
+      ['(whispered)', '耳语'],
+      ['(spoken word)', '念白'],
     ];
+    // 人声分配 —— 写在 段落标签 后面 的 ｜ 里 (我们 解析 后 明确 告诉 引擎, 比 括号 可靠)
+    const VOICE_TAGS = ['男声', '女声', '合唱', '对唱', '轻哼', '说唱', '清唱', '童声',
+                        '低沉', '沙哑', '气声', '温柔', '清亮', '空灵', '磁性', '耳语',
+                        '呐喊', '吟唱', '粤语', '国语', '英文'];
     const group = (title, kind, items) =>
       `<div class="mus-spec-row"><span class="mus-spec-title">${title}</span>` +
       items.map(x => tagBtn(x[0], x[1], x[2], x[3], x[4])).join('') + '</div>';
@@ -5462,7 +5472,11 @@ function bindMusicCreate() {
       '<div class="mus-spec-tpls">' +
       ANNOTS.map((a, i) => `<button type="button" class="chip" data-annot="${i}" title="${esc(a[1])}">${esc(a[0])}</button>`).join('') +
       '</div>' +
-      '<div class="mus-spec-rules">标记 单独 一行 · 器乐段 留空 · 同一段落 每次 用 同一个 标记<br>各段 行数 别 差 太 多 —— 引擎 按 段落 分 时长, 某段 词 太 挤 就 会 唱 快 / 漏词</div>';
+      '<div class="mus-spec-sub">人声分配 · 写在 标签 后面 的 ｜ 里</div>' +
+      '<div class="mus-spec-tpls">' +
+      VOICE_TAGS.map(v => `<button type="button" class="chip" data-voice="${esc(v)}" title="放在 标签 后面, 比如 [Chorus｜${esc(v)}]">｜${esc(v)}</button>`).join('') +
+      '</div>' +
+      '<div class="mus-spec-rules">标记 单独 一行 · 器乐段 留空 · 同一段落 每次 用 同一个 标记<br>｜ 后面 写 谁 唱 (引擎 会 明确 收到), 括号 里 写 这段 的 特别 说明 (乐器/编制/唱法)<br>各段 行数 别 差 太 多 —— 引擎 按 段落 分 时长, 某段 词 太 挤 就 会 唱 快 / 漏词</div>';
     btn.onclick = (e) => {
       e.stopPropagation();
       const open = menu.hidden; menu.hidden = !open;
@@ -5489,6 +5503,7 @@ function bindMusicCreate() {
     $$('#mus-spec-menu button[data-tag]').forEach(b => b.onclick = () => put('[' + b.dataset.tag + ']'));
     $$('#mus-spec-menu button[data-tpl]').forEach(b => b.onclick = () => put(TPLS[+b.dataset.tpl][1], true));
     $$('#mus-spec-menu button[data-annot]').forEach(b => b.onclick = () => put(ANNOTS[+b.dataset.annot][0]));
+    $$('#mus-spec-menu button[data-voice]').forEach(b => b.onclick = () => put('｜' + b.dataset.voice));
   })();
   // —— 歌词 体检: 按 标准 标签 规范 检查 ——
   (function () {
@@ -5521,12 +5536,14 @@ function bindMusicCreate() {
         if (m) {
           flush();
           const raw = m[1].trim().toLowerCase();
+          // 剥 掉 ｜ 后面的 人声 说明 —— 它 不 是 标签 名
+          const head = raw.split(/[｜|丨]/)[0].trim();
           // 带 序号 的 写法 (verse 1 / chorus 2) 算 同一个 标签
-          const base = raw.replace(/[\s_-]*\d+$/, '').trim();
+          const base = head.replace(/[\s_-]*\d+$/, '').trim();
           cur = base; curHas = false; curLines = 0; nTags++;
           if (!STD[base]) {
-            const zh = CN2EN[raw] || CN2EN[base];
-            issues.push(['bad', '[' + raw + '] 不 在 标准 标签 里' + (zh ? ' —— 是不是想写 [' + zh + ']?' : '')]);
+            const zh = CN2EN[head] || CN2EN[base];
+            issues.push(['bad', '[' + head + '] 不 在 标准 标签 里' + (zh ? ' —— 是不是想写 [' + zh + ']?' : '')]);
           }
           continue;
         }
@@ -5556,6 +5573,22 @@ function bindMusicCreate() {
       const openP = (raw.match(/[(（]/g) || []).length;
       const closeP = (raw.match(/[)）]/g) || []).length;
       if (openP !== closeP) issues.push(['bad', '括号 没 闭合 (' + openP + ' 开 / ' + closeP + ' 闭) —— 说明 会 被 当 歌词 唱出来']);
+      // 标签 后 的 ｜ 人声 词 —— 认 不出 的 词 等于 白写 (引擎 收 不 到)
+      const VOICE_OK = ['男声', '女声', '双人', '对唱', '男女', '和声', '合唱', '轻哼', '哼唱',
+                        '粤语', '国语', '普通话', '英文', '英语', '日语', '韩语',
+                        '低沉', '沙哑', '气声', '温柔', '清亮', '空灵', '磁性', '高八度', '低八度',
+                        '真假声', '耳语', '呢喃', '呐喊', '转音', '渐强', '收声', '怒唱',
+                        '吟唱', '说唱', '清唱', '童声'];
+      const badVoice = [];
+      (raw.match(/\[[^\]]{1,60}｜([^｜\n\]]{1,40})\]/g) || []).forEach(m => {
+        const tail = (m.split('｜')[1] || '').replace(/\]\s*$/, '');
+        tail.split(/[｜|丨·\/、,\s]+/).forEach(w => {
+          w = w.trim();
+          if (w && !VOICE_OK.some(v => w.includes(v) || v.includes(w)) && !badVoice.includes(w)) badVoice.push(w);
+        });
+      });
+      if (badVoice.length)
+        issues.push(['warn', '标签 后 的 ｜ 有 认 不出 的 词: ' + badVoice.join(' / ') + ' —— 引擎 收 不 到']);
       if (!issues.length) {
         menu.innerHTML = '<div class="mus-check-ok">✓ 段落 标记 符合 规范 —— ' + nTags + ' 段</div>';
       } else {
