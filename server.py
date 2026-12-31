@@ -2384,6 +2384,8 @@ class H(BaseHTTPRequestHandler):
             #   否则 用户 看不到 也就 无法 复刻 / 做 A/B (老板 12-31 的 卡点).
             if r.get("seed") is not None:
                 _ap["seed"] = r["seed"]
+            if r.get("fingerprint"):
+                _ap["fingerprint"] = r["fingerprint"]
             if r.get("lyrics_sent"):
                 _ap["lyrics_sent"] = r.get("lyrics_sent")     # 引擎 真正 收到 的 歌词 (粤语 = 粤拼)
             self._j(self._fix_urls(GC.envelope(

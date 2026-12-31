@@ -5088,6 +5088,7 @@ function renderMusic() {
               <label>步数<input type="number" id="mus-steps-in" value="" min="1" max="30" placeholder="默认"></label>
               <label>种子<input type="number" id="mus-seed-in" value="" min="0" placeholder="随机"></label>
             </div>
+            <p class="field-note"><b>种子</b> = 决定「这段随机从哪开始」的数字。<b>留空</b> = 每次都随机，每首都不一样；<b>填一个数字</b>（比如 0）= 锁死 —— 同样的种子 + 同样的提示词 + 同样的词 = <b>每次出同一首歌</b>（做「同一首歌换词」就靠它）。出歌后完成那行会显示这次用的种子和版本指纹。</p>
             <datalist id="mus-key-list">
               <option value="C major"></option><option value="G major"></option><option value="D major"></option>
               <option value="A major"></option><option value="E major"></option><option value="B major"></option>
@@ -6025,6 +6026,7 @@ async function musicGenerate() {
       + (data.lyric_language ? ' · 歌词语言 ' + data.lyric_language : '')
       + (data.yue_romanized ? ' · 已转粤拼' : '')
       + (data.seed !== undefined && data.seed !== null ? ' · 种子 ' + data.seed : '')
+      + (data.fingerprint ? ' · 指纹 ' + data.fingerprint : '')
       + (data.vocal_plan ? ' · 人声计划 ' + data.vocal_plan : '');
     state.musTracks.unshift({
       title: data.title || title || '未命名', url: item.url || '',

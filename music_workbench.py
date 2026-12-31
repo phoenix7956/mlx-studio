@@ -505,6 +505,17 @@ def _plan_to_natural(plan):
     return "; ".join("%s in %s" % (d, " and ".join(s)) for d, s in buckets.items())
 
 
+def _fingerprint(prompt, lyrics, seed, model, dur):
+    """输入 的 短 指纹 (8 位) —— 用来 判断 「两版 的 输入 到底 一不一样」."""
+    try:
+        import hashlib
+        raw = "\n".join([str(prompt or ""), str(lyrics or ""), str(seed),
+                          str(model or ""), str(dur)])
+        return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]
+    except Exception:
+        return ""
+
+
 def _dur_reason(info):
     """时长 依据 -> 一句 人话 (界面 显示 「自动 为什么 是 这个 时长」)"""
     if not info:
@@ -716,8 +727,12 @@ def generate(payload, out_dir=None, timeout=1200):
     seed = payload.get("seed")
     # 种子 留空 = 随机 —— 但 **随机 出来 的 那个 值 必须 告诉 用户**,
     #   否则 想 复刻/做 A/B 时 无从下手 (老板 12-31: 「完全一样, 两次 出 的 不一样」).
+    # ⚠⚠ 别 用 `str(seed or "")` —— **0 是 falsy**! 种子 填 0 (合法 值) 会 被 当成
+    #   「没填」-> 每次 随机 -> 老板 12-31 报的 「完全一样 两次 出 的 不一样」 就是 这个.
+    _raw = payload.get("seed")
+    _txt = ("" if _raw is None else str(_raw)).strip()
     try:
-        seed = int(str(seed).strip()) if str(seed or "").strip() != "" else None
+        seed = int(_txt) if _txt != "" else None
     except (TypeError, ValueError):
         seed = None
     if seed is None:
@@ -772,6 +787,10 @@ def generate(payload, out_dir=None, timeout=1200):
                             "model": ours_model or _OURS.MODEL_ID, "note": msg,
                             "duration_auto": bool(auto), "duration_reason": _dur_reason(dur_info),
                             "seed": seed,
+                            # 版本指纹 —— prompt+歌词+种子+模型+时长 的 哈希.
+                            #   界面上 两版 指纹 相同 = 输入 完全 一样 (输出 还 不同 才 是 引擎 侧 问题);
+                            #   指纹 不同 = 输入 变了 (多半 是 期间 改 了 代码 或 改 了 提示词).
+                            "fingerprint": _fingerprint(prompt, lyrics, seed, ours_model, dur),
                             "vocal_plan": vocal_plan, "lyric_language": vlang or "",
                             "yue_romanized": bool(roman_report and roman_report.get("ok")),
                             "roman_report": roman_report or {},
