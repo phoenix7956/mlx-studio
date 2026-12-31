@@ -767,6 +767,8 @@ button.generate{width:100%;margin-top:16px;display:inline-flex;align-items:cente
 .mus-guide-tags span.chip:hover{background:var(--accent);color:#fff}
 .mus-guide-copy{display:flex;align-items:center;gap:8px;padding:7px 8px;border-bottom:1px solid var(--sep)}
 .mus-guide-copy .field-note{font-size:.7rem}
+.mus-std-tbl td.col-tag{white-space:nowrap;color:var(--text)}
+.mus-std-tbl .mus-voice{color:var(--text-2);font-size:.68rem;display:block;margin-top:2px}
 .mus-guide-lbl{font-size:.68rem;color:var(--text-2);margin:4px 0 2px}
 .mus-guide-ol{margin:0;padding-left:16px;font-size:.72rem;line-height:1.7;color:var(--text-2)}
 .mus-guide-skel{font-size:.72rem;line-height:1.75;color:var(--text);background:var(--bg-3);
@@ -5464,41 +5466,81 @@ function bindMusicCreate() {
 
     // —— 可 拷贝 的 完整规范 (一段 自包含, 贴给 AI / 谁 都 能 照着 写) ——
     const COPY_TXT = [
-      '写歌请严格按下面这份结构，段落标签只用英文、单独占一行、行数按标注来：',
+      '【完整版样板 · 照抄这个结构】',
       '',
-      '[Intro]        留空               （要指定乐器就在下一行写括号）',
-      '[Verse 1]      4~6 行',
-      '[Pre-Chorus]   2~4 行',
-      '[Chorus]       4~6 行             （可加 ｜谁唱 ｜唱法 ｜语言）',
-      '[Verse 2]      4~6 行',
-      '[Pre-Chorus]   2~4 行',
-      '[Chorus]       4~6 行             （词必须和第一个 Chorus 完全一样）',
-      '[Bridge]       4 行               （可加 ｜唱法）',
-      '[Chorus]       4~6 行',
-      '[Outro]        留空 或 2~4 行      （要指定乐器就在下一行写括号）',
+      '[Intro]',
+      '(干净的吉他琶音，柔和的铺底，不要鼓)',
       '',
-      '① 这段叫什么：[Verse 1] —— 单独占一行，只用英文。',
-      '   intro 前奏 / verse 主歌 / pre-chorus 预副歌 / chorus 副歌 / hook 钩子 / refrain 叠句 /',
-      '   bridge 桥段 / instrumental 器乐段 / interlude 间奏 / break 停顿段 / drop 爆点段 / outro 尾奏',
-      '   intro instrumental interlude break drop outro 是器乐段，下面必须留空；其余是唱段，下面写词。',
-      '   别写秒数（[outro 6s] 那几个字会被唱出来）、别写词、别用中文（[副歌] 模型看不懂）。',
+      '[Verse 1｜男声 粤语]',
+      '風吹過舊巷',
+      '前路滿是迷惘',
+      '幾多挫折撞向',
+      '心裏那道光',
       '',
-      '② 这段谁唱、怎么唱：[Chorus｜男女粤语和声对唱] —— 紧跟在 [Chorus] 后面，词之间空格隔开。',
-      '   谁唱：男声 女声 合唱 对唱 双人 男女 和声 童声 轻哼 哼唱 清唱 说唱',
-      '   唱法：低沉 沙哑 气声 温柔 清亮 空灵 磁性 高八度 低八度 真假声 耳语 呢喃 呐喊 转音 渐强 收声 怒唱 吟唱',
-      '   语言：粤语 国语 普通话 英文 英语 日语 韩语',
-      '   词表里的词最稳（男声/女声/合唱/低沉/耳语/粤语…）；写了表里没有的（比如「摇滚风」）也不会丢，',
-      '   会当这段的风格一起给模型。整首的曲风写上面的「风格提示词」框，单段的情绪写 (括号)。',
+      '[Pre-Chorus｜男声 粤语]',
+      '就算夜色遮天',
+      '就算步履匆忙',
+      '心中那團火',
+      '從未肯退讓',
       '',
-      '③ 这段怎么演：(吉他琶音 不要鼓) —— 写在 [Chorus] 下面那一行，括号要成对。',
-      '   例：[Chorus] 下一行 (full band, bright brass)；[Intro] 下一行 (soft guitar arpeggio, no drums)',
-      '   写乐器、编制、气氛，中英文都行。括号里的字不会被唱出来（实测过），放心写。',
+      '[Chorus｜男女粤语和声对唱]',
+      '堅持信仰',
+      '縱路遠也不慌',
+      '哪怕滿身風霜',
+      '仍守住心中方向',
       '',
-      '另外四条硬规矩：',
-      '1. 副歌重复两次三次时，词必须一样 —— 不一样就变成三段不同的歌。',
-      '2. 各段行数别差太远（最长不超过最短的两倍）—— 词多的那段会唱得飞快、漏词。',
-      '3. 同一段永远用同一个名字 —— 副歌每次都写 [chorus]，别一会儿 chorus 一会儿 hook。',
-      '4. 粤语歌词要勾「转粤拼」—— 否则汉字会被唱成国粤混搭、吃字。',
+      '[Verse 2｜男声 粤语]',
+      '得失不必計較',
+      '浮沉自有主張',
+      '見過世間冷暖',
+      '更懂何為堅強',
+      '',
+      '[Bridge｜女声 低沉沙哑]',
+      '人潮來來往往',
+      '誰能一直光亮',
+      '但我心底的答案',
+      '從來未變樣',
+      '',
+      '[Chorus｜男女粤语和声对唱]',
+      '堅持信仰',
+      '縱路遠也不慌',
+      '',
+      '[Outro｜双人轻哼收尾]',
+      '(渐弱，钢琴独奏)',
+      '堅持信仰',
+      '任風雨再狂',
+      '我仍守住',
+      '心中那道光',
+      '',
+      '【标准格式 · 只有这一种】',
+      '[段落名｜谁唱 怎么唱 语言]        ← 段落名和标注在同一个方括号、同一行',
+      '(这段怎么演 —— 乐器/编制/气氛)    ← 圆括号写在下一行',
+      '歌词写在这行下面',
+      '',
+      '【全部段落】',
+      '[intro]       前奏·器乐段     留空          [Intro] 下一行 (吉他琶音 不要鼓)',
+      '[verse]       主歌·唱段       4~6 行        [Verse 1｜男声 粤语]',
+      '[pre-chorus]  预副歌·唱段     2~4 行        [Pre-Chorus｜男声 低沉 粤语]',
+      '[chorus]      副歌·唱段       4~6 行        [Chorus｜男女粤语和声对唱]',
+      '[hook]        钩子·唱段       2~4 行        [Hook 1｜说唱]',
+      '[refrain]     叠句·唱段       4~6 行        [Refrain｜合唱]',
+      '[bridge]      桥段·唱段       4 行          [Bridge｜女声 低沉沙哑]',
+      '[instrumental] 器乐段·没人声  留空          [Instrumental] 下一行 (全乐队 鼓点渐入)',
+      '[outro]       尾奏·器乐段     留空或2~4 行   [Outro｜双人轻哼收尾] 下一行 (渐弱 钢琴独奏)',
+      '',
+      '【｜ 后面能写】',
+      '谁唱：男声 女声 合唱 对唱 双人 男女 和声 童声 轻哼 哼唱 清唱 说唱',
+      '怎么唱：低沉 沙哑 气声 温柔 清亮 空灵 磁性 高八度 低八度 真假声 耳语 呢喃 呐喊 转音 渐强 收声 怒唱 吟唱',
+      '语言：粤语 国语 普通话 英文 英语 日语 韩语',
+      '',
+      '【() 里能写 · 括号里的字不会被唱出来】',
+      '(吉他琶音) (暖铺底) (鼓点渐入) (全乐队 明亮铜管) (只留人声) (808 低音) (无伴奏)',
+      '(渐弱收尾) (半速 重鼓) (大合唱 全员同声) (男声主唱 女声和声) (一唱一和) (多层和声) (耳语) (念白)',
+      '',
+      '【三条别踩】',
+      '1. 段落名只写英文、别写秒数 —— [outro 6s] 那几个字会被唱出来',
+      '2. 括号要成对、且另起一行 —— 少个右括号，里面的字会被唱出来',
+      '3. 副歌重复时词要一样；各段行数别差太远（最长 ≤ 最短×2）—— 词多的那段会唱得飞快、漏词',
     ].join('\n');
 
     // —— 体检 ——
@@ -5557,38 +5599,34 @@ function bindMusicCreate() {
       const chk = !issues.length
         ? '<div class="mus-check-ok">✓ 当前歌词 符合 规范（' + nTags + ' 段）</div>'
         : issues.map(([lv, t]) => '<div class="mus-check-i ' + lv + '">' + (lv === 'bad' ? '✕' : '!') + ' ' + esc(t) + '</div>').join('');
+      const VOICE_LINE = ['男声', '女声', '合唱', '对唱', '双人', '男女', '和声', '童声', '轻哼', '哼唱', '清唱', '说唱',
+        '低沉', '沙哑', '气声', '温柔', '清亮', '空灵', '磁性', '高八度', '低八度', '真假声', '耳语', '呢喃', '呐喊',
+        '转音', '渐强', '收声', '怒唱', '吟唱', '粤语', '国语', '普通话', '英文', '英语', '日语', '韩语'];
+      const same = '｜后可写 同 Verse 1';
+      const tbl = (rows) => '<table class="mus-guide-tbl mus-std-tbl"><tr><th>段落</th><th>是什么 · 写几行</th><th>怎么标</th></tr>' +
+        rows.map(r => '<tr><td class="col-tag">' + r[0] + '</td><td>' + r[1] + '</td><td>' + r[2] + '</td></tr>').join('') + '</table>';
+      const STD_ROWS = [
+        ['[Intro]', '前奏 · 器乐段 · 留空', '下一行 (吉他琶音 不要鼓)'],
+        ['[Verse 1｜男声 粤语]', '主歌 · 唱段 · 4~6 行', '｜后可写：<span class="mus-voice">' + VOICE_LINE.join(' ') + '</span>'],
+        ['[Pre-Chorus｜男声 低沉 粤语]', '预副歌 · 唱段 · 2~4 行', same],
+        ['[Chorus｜男女粤语和声对唱]', '副歌 · 唱段 · 4~6 行 · 重复出现时词要一样', same],
+        ['[Verse 2｜男声 粤语]', '主歌 · 唱段 · 4~6 行', same],
+        ['[Bridge｜女声 低沉沙哑]', '桥段 · 唱段 · 4 行', same],
+        ['[Hook｜说唱]', '钩子 · 唱段 · 2~4 行', same],
+        ['[Refrain｜合唱]', '叠句 · 唱段 · 4~6 行', same],
+        ['[Instrumental]', '器乐段 · 没人声 · 留空', '下一行 (全乐队 鼓点渐入)'],
+        ['[Outro｜双人轻哼收尾]', '尾奏 · 器乐段 · 留空 或 2~4 行', '下一行 (渐弱 钢琴独奏)'],
+      ];
       menu.innerHTML =
-        '<div class="mus-guide-copy"><button type="button" class="chip" id="mus-guide-copy">复制 完整规范</button>' +
-          '<span class="field-note">贴给 AI / 新人 / 任何人都能照着写</span></div>' +
+        '<div class="mus-guide-copy"><button type="button" class="chip" id="mus-guide-copy">复制 标准</button>' +
+          '<span class="field-note">整份贴给 AI / 新人，照着就能写</span></div>' +
         sec('当前歌词 检查', chk) +
-        sec('照 这样 写', '<div class="mus-guide-skel">' +
-          '<b>[Intro]</b>　　　　　　　 留空　　　　　　· 可写 (乐器)<br>' +
-          '<b>[Verse 1｜男声 粤语]</b>　 4~6 行<br>' +
-          '<b>[Pre-Chorus｜男声 粤语]</b> 2~4 行<br>' +
-          '<b>[Chorus｜男女粤语和声对唱]</b> 4~6 行<br>' +
-          '<b>[Verse 2｜男声 粤语]</b>　 4~6 行<br>' +
-          '<b>[Pre-Chorus｜男声 粤语]</b> 2~4 行<br>' +
-          '<b>[Chorus｜男女粤语和声对唱]</b> 4~6 行　（词跟 第一个 Chorus 一样）<br>' +
-          '<b>[Bridge｜女声 低沉沙哑]</b>　4 行<br>' +
-          '<b>[Chorus｜男女粤语和声对唱]</b> 4~6 行<br>' +
-          '<b>[Outro｜双人轻哼收尾]</b>　留空 或 2~4 行' +
-          '</div>' +
-          '<table class="mus-guide-tbl" style="margin-top:6px"><tr><th>写法</th><th>写在哪</th><th>标什么</th></tr>' +
-          '<tr><td><code>[Chorus]</code></td><td>单独占一行</td><td>这段叫什么</td></tr>' +
-          '<tr><td><code>｜男声 低沉</code></td><td>紧跟 <code>[Chorus]</code> 后面</td><td>这段谁唱、怎么唱</td></tr>' +
-          '<tr><td><code>(吉他琶音)</code></td><td>写在 <code>[Chorus]</code> 下面那一行</td><td>这段怎么演（不会被唱出来）</td></tr>' +
-          '</table>') +
+        sec('标准格式 · 一张表', tbl(STD_ROWS)) +
+        sec('三条别踩', '<div class="mus-guide-p">① 段落名 只写 英文、别 写 秒数（[outro 6s] 会被 唱出来）<br>' +
+          '② 括号 要 成对、且 另起 一行 —— 少 个 右括号 里 的 字 会被 唱出来<br>' +
+          '③ 副歌 重复 时 词 要 一样；各段 行数 别 差 太 远（最长 ≤ 最短×2）</div>') +
         sec('曲风 骨架 · 点一下 套用', '<div class="mus-guide-tpls">' +
-          TPLS.map((t, i) => '<button type="button" class="chip" data-tpl="' + i + '" title="' + esc(t[2]) + '">' + esc(t[0]) + '</button>').join('') + '</div>') +
-        sec('段落名 · 点一下 插入', '<div class="mus-guide-lbl">器乐段 · 下面留空</div><div class="mus-guide-tags">' +
-          TAGS.filter(t => t[2] === 'inst').map(t => '<span class="chip" data-tag="' + t[0] + '" title="' + t[1] + ' · 写 0 行">[' + t[0] + ']</span>').join('') + '</div>' +
-          '<div class="mus-guide-lbl">唱段 · 下面写词</div><div class="mus-guide-tags">' +
-          TAGS.filter(t => t[2] === 'vocal').map(t => '<span class="chip" data-tag="' + t[0] + '" title="' + t[1] + ' · 写 ' + t[3] + '">[' + t[0] + ']</span>').join('') + '</div>') +
-        sec('人声 ｜ · 点一下 插入', '<div class="mus-guide-tags">' +
-          VOICE_TAGS.map(v => '<span class="chip" data-voice="' + esc(v) + '" title="放在 标签 后面">｜' + esc(v) + '</span>').join('') + '</div>') +
-        sec('制作说明 ( ) · 点一下 插入', '<div class="mus-guide-tags">' +
-          ANNOTS.map((a, i) => '<span class="chip" data-annot="' + i + '" title="' + esc(a[1]) + '">' + esc(a[0]) + '</span>').join('') + '</div>' +
-          '<div class="mus-guide-p">别 踩 三个 坑: ① 段落名 只写 英文、别 写 秒数（[outro 6s] 会被 唱出来）② 括号 要 成对（少 右括号 里 的 字 会被 唱出来）③ 副歌 重复 时 词 要 一样。</div>');
+          TPLS.map((t, i) => '<button type="button" class="chip" data-tpl="' + i + '" title="' + esc(t[2]) + '">' + esc(t[0]) + '</button>').join('') + '</div>');
     }
 
     // —— 交互 ——
