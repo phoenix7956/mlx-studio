@@ -749,6 +749,22 @@ button.generate{width:100%;margin-top:16px;display:inline-flex;align-items:cente
 .mus-check-i.warn{color:var(--text-2)}
 .mus-check-i.bad{color:#c0392b}
 .mus-check-ok{padding:7px 8px;font-size:.74rem;color:var(--accent)}
+.mus-guide-popup{min-width:420px;max-width:520px;max-height:70vh}
+.mus-guide-head{padding:6px 8px;font-size:.76rem;line-height:1.55;border-bottom:1px solid var(--sep);
+  color:var(--text-2)}
+.mus-guide-sec{padding:6px 8px;border-bottom:1px solid var(--sep)}
+.mus-guide-sec:last-child{border-bottom:0}
+.mus-guide-sec h5{margin:0 0 4px;font-size:.74rem;color:var(--accent);font-weight:600}
+.mus-guide-p{font-size:.72rem;line-height:1.6;color:var(--text-2);margin-bottom:4px}
+.mus-guide-p code,.mus-guide-ol code{background:var(--bg-3);padding:1px 4px;border-radius:3px;font-size:.7rem}
+.mus-guide-tbl{width:100%;border-collapse:collapse;font-size:.7rem}
+.mus-guide-tbl th{text-align:left;color:var(--text-2);font-weight:500;padding:2px 4px;border-bottom:1px solid var(--sep)}
+.mus-guide-tbl td{padding:2px 4px;color:var(--text-2);border-bottom:1px solid var(--sep)}
+.mus-guide-tbl td:first-child{white-space:nowrap}
+.mus-guide-tbl code{color:var(--text);font-size:.7rem}
+.mus-guide-tags{display:flex;flex-wrap:wrap;gap:3px}
+.mus-guide-tags span{font-size:.68rem;padding:1px 6px;border-radius:9px;background:var(--bg-3);color:var(--text-2)}
+.mus-guide-ol{margin:0;padding-left:16px;font-size:.72rem;line-height:1.7;color:var(--text-2)}
 .music-struct-secs label{flex-direction:row;align-items:center;gap:4px;font-size:.72rem;color:var(--text-2)}
 .music-struct-secs input[type=number]{width:50px;padding:2px 5px;font:inherit;font-size:.72rem;
   border-radius:5px;border:1px solid var(--sep);background:var(--bg-3);color:var(--text)}
@@ -5047,6 +5063,8 @@ function renderMusic() {
                   <span class="image-menu-popup mus-spec-popup" id="mus-spec-menu" role="menu" hidden></span></span>
                 <span class="image-menu"><button type="button" class="chip" id="mus-check-btn" title="按 规范 检查 歌词 的 段落 标记">检查</button>
                   <span class="image-menu-popup mus-check-popup" id="mus-check-menu" role="menu" hidden></span></span>
+                <span class="image-menu"><button type="button" class="chip" id="mus-guide-btn" title="完整 的 歌词 写作 规范">说明</button>
+                  <span class="image-menu-popup mus-guide-popup" id="mus-guide-menu" role="menu" hidden></span></span>
               </div>
               <textarea id="mus-lyrics-in" placeholder="留空 或 勾选 纯音乐, 可 生成 无人声 音轨。段落标签：[verse] [pre-chorus] [chorus] [hook] [bridge] [instrumental] [intro] [outro]。指定谁唱：在标签后加 ｜男声 ｜女声 ｜男女对唱 ｜轻哼 ｜低沉沙哑 ｜粤语"></textarea>
               <div id="mus-jyut-box" hidden>
@@ -5504,6 +5522,51 @@ function bindMusicCreate() {
     $$('#mus-spec-menu button[data-tpl]').forEach(b => b.onclick = () => put(TPLS[+b.dataset.tpl][1], true));
     $$('#mus-spec-menu button[data-annot]').forEach(b => b.onclick = () => put(ANNOTS[+b.dataset.annot][0]));
     $$('#mus-spec-menu button[data-voice]').forEach(b => b.onclick = () => put('｜' + b.dataset.voice));
+  })();
+  // —— 完整 规范 (写歌 时 就在 手边, 不用 去 翻 文档) ——
+  (function () {
+    const btn = $('#mus-guide-btn'), menu = $('#mus-guide-menu');
+    if (!btn || !menu) return;
+    const sec = (title, body) => '<div class="mus-guide-sec"><h5>' + title + '</h5>' + body + '</div>';
+    const tagRows = (rows) => '<table class="mus-guide-tbl"><tr><th>标签</th><th>说明</th><th>行数</th></tr>' +
+      rows.map(r => '<tr><td><code>[' + r[0] + ']</code></td><td>' + r[1] + '</td><td>' + r[2] + '</td></tr>').join('') + '</table>';
+    menu.innerHTML =
+      '<div class="mus-guide-head">标记 说「这段是什么」，括号 说「这段怎么演」；行数均衡，引擎 才分得匀。</div>' +
+      sec('器乐段 · 下面留空', tagRows([
+        ['intro', '前奏', '0'], ['instrumental', '器乐段', '0'], ['interlude', '间奏', '0'],
+        ['break', '停顿段', '0'], ['drop', '爆点段', '0'], ['outro', '尾奏', '0'],
+      ])) +
+      sec('唱段 · 下面写词', tagRows([
+        ['verse', '主歌', '4~6'], ['pre-chorus', '预副歌', '2~4'], ['chorus', '副歌', '4~6'],
+        ['hook', '钩子', '2~4'], ['refrain', '叠句', '4~6'], ['bridge', '桥段', '4'],
+      ])) +
+      sec('人声分配 · 写在标签后面的 ｜ 里', '<div class="mus-guide-p">写法：<code>[Chorus｜男女粤语和声对唱]</code> —— 界面会把它<b>明确写进提示词</b>，引擎一定收得到（比括号可靠）。多个词用空格隔开。</div>' +
+        '<div class="mus-guide-tags">' +
+        ['男声', '女声', '合唱', '对唱', '轻哼', '说唱', '清唱', '童声', '低沉', '沙哑', '气声',
+         '温柔', '清亮', '空灵', '磁性', '耳语', '呐喊', '吟唱', '粤语', '国语', '英文']
+          .map(v => '<span>' + v + '</span>').join('') + '</div>') +
+      sec('制作说明 · 段落里的括号', '<div class="mus-guide-p">写这段怎么演：乐器、编制、唱法。<b>括号里的字不会被唱出来</b>（实测过，中英文都安全）。</div>' +
+        '<div class="mus-guide-tags">' +
+        ['(soft guitar arpeggio)', '(warm pad, no drums)', '(building drums, rising synth)',
+         '(full band, bright brass)', '(stripped, vocal only)', '(808 bass, dark minor key)',
+         '(acapella)', '(fade out)', '(half time, heavy drums)', '(choir unison, all voices)',
+         '(male lead, female backing)', '(call and response)', '(layered harmonies)',
+         '(whispered)', '(spoken word)']
+          .map(v => '<span>' + v + '</span>').join('') + '</div>') +
+      sec('五条规矩', '<ol class="mus-guide-ol">' +
+        '<li>只用<b>英文</b>标记（引擎只认英文，中文会被当歌词）</li>' +
+        '<li>标记<b>单独一行</b>，里面不要写秒数（<code>[outro 6s]</code> 会被唱出来）</li>' +
+        '<li>器乐段下面留空（留了词就变成唱段）</li>' +
+        '<li>同一个功能用同一个标记（副歌都叫 chorus）</li>' +
+        '<li>各段行数别差太远（最长 ≤ 最短 × 2），否则词多的那段会被挤</li>' +
+        '</ol>') +
+      sec('时长', '<div class="mus-guide-p">勾「自动时长」时按<b>字数 + 换气 + 段落结构 + BPM</b>算：折行不影响时长，慢歌自动要更多（88 BPM 的 190 秒 ≈ 76 BPM 的 240 秒）。手动时长是硬指标，给短了就是唱不完。</div>') +
+      sec('完整文档', '<div class="mus-guide-p">仓库里：<code>docs/歌词写作规范.md</code>（含曲风结构模板、常见坑、FAQ）</div>');
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const open = menu.hidden; menu.hidden = !open;
+      btn.setAttribute('aria-expanded', String(open));
+    };
   })();
   // —— 歌词 体检: 按 标准 标签 规范 检查 ——
   (function () {
