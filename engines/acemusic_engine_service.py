@@ -119,6 +119,7 @@ def main():
             # 写 song.json —— 别的 引擎 都 写 (ACE-Step / Music3).
             #   不 写 的 话: 输出目录 里 的 副本 没 元信息 (广场 里 没 提示词 / 没法 复刻).
             try:
+                _plan = j.get("plan") or {}
                 _meta = {
                     "prompt": prompt,
                     "lyrics": lyrics,
@@ -126,6 +127,13 @@ def main():
                     "duration": float(j.get("seconds") or dur),
                     "seed": seed if seed is not None else j.get("seed"),
                     "engine": "ace-music-v1-flash",
+                    # 引擎 自己 写 的 plan —— caption 是 它 把 歌词/提示词 消化 后 的
+                    #   结果 (人声 标注 有没有 被 读懂, 看 caption 就 知道).
+                    "caption": _plan.get("caption") or "",
+                    "bpm": _plan.get("bpm"),
+                    "keyscale": _plan.get("keyscale"),
+                    "language": _plan.get("language"),
+                    "timesignature": _plan.get("timesignature"),
                     "lm_model": j.get("lm_model") or j.get("model") or "acemusic",
                     "dit_model": j.get("dit_model") or "acemusic",
                     "format": "mp3",

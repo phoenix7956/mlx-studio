@@ -147,8 +147,14 @@ def _canon_section(tag):
     return ("%s %s" % (canon, num)).strip()
 
 
-def parse_lyric_tags(lyrics):
+def parse_lyric_tags(lyrics, keep_annotations=False):
     """段落 标签 -> (干净歌词, 人声计划, 语言提示).
+
+    keep_annotations=True 时, 标签 里 的 ｜人声 标注 **原样 留在 歌词 里** ——
+      ace-music / Music3 这 类 通用 LLM **读得懂** 歌词 里 的 标注
+      (实测: acemusic 收到 "[Chorus｜男声 粤语 合唱 高八度 呐喊]" 后,
+       它 自己 的 plan caption 写 出 了 "anthemic group choir vocals" —— 读懂了),
+      所以 这 两个 引擎 不 该 把它 剥 掉.
 
     · 标签 规范化 成 引擎 认 的 写法 ([Pre1] -> [Pre-Chorus 1], [Verse1] -> [Verse 1])
     · 标签 里 的 人声/语言 备注 (｜男声 粤语) 拎出来 -> 提示词 里 的 「人声计划」
@@ -190,7 +196,7 @@ def parse_lyric_tags(lyrics):
                 bits.append(w)
         if bits:
             plan.append("%s: %s" % (head, ", ".join(dict.fromkeys(bits))))
-        out.append("[%s]" % head)
+        out.append(line.strip() if keep_annotations else "[%s]" % head)
     return "\n".join(out), "; ".join(plan), lang
 
 
@@ -590,7 +596,12 @@ def generate(payload, out_dir=None, timeout=1200):
     #   标签 是 用户 最准 的 规格 (「[Verse1｜男声 粤语]」): 中文 备注 不能 当 歌词 唱,
     #   要 变成 提示词 里 的 「人声计划」; 标签 里 读到 的 语言 也 算数.
     lyrics = (payload.get("lyrics") or "").strip()
-    lyrics, vocal_plan, tag_lang = parse_lyric_tags(lyrics)
+    # ace-music / Music3 读得懂 歌词 里 的 ｜标注 (它 自己 的 plan caption 会 用 上),
+    #   所以 这 两个 引擎 **保留** 标注; ACE-Step 的 5Hz LM 认 结构化 metadata,
+    #   标注 留 歌词 里 反而 会被 当 歌词 唱 (国粤混唱), 所以 给 它 剥 掉.
+    _want = str(payload.get("model") or "")
+    _keep_ann = ("ace-music" in _want) or ("music3" in _want)
+    lyrics, vocal_plan, tag_lang = parse_lyric_tags(lyrics, keep_annotations=_keep_ann)
     # 粤语字 转换（可选）—— 换 完 引擎 的 发音 先验 才 会 翻 到 粤语
     if payload.get("cantonese_chars"):
         lyrics = to_cantonese_chars(lyrics)
