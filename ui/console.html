@@ -5486,7 +5486,8 @@ function bindMusicCreate() {
       '   谁唱：男声 女声 合唱 对唱 双人 男女 和声 童声 轻哼 哼唱 清唱 说唱',
       '   唱法：低沉 沙哑 气声 温柔 清亮 空灵 磁性 高八度 低八度 真假声 耳语 呢喃 呐喊 转音 渐强 收声 怒唱 吟唱',
       '   语言：粤语 国语 普通话 英文 英语 日语 韩语',
-      '   不在表里的词等于没写（引擎收不到）。粤语建议同时勾「转粤拼」。',
+      '   写词表里的（人声/唱法/语言）最可靠；写表里没有的（比如「摇滚风」）也不会丢，',
+      '   会当这段的风格一起带进提示词。整首的曲风写在上面的「风格提示词」框；单段的情绪/编曲写进 (括号)。',
       '',
       '③ 制作说明 ()：写在段落里面（标签下一行），括号必须成对。',
       '   例：[Chorus] 下一行 (full band, bright brass)；[Intro] 下一行 (soft guitar arpeggio, no drums)',
@@ -5545,15 +5546,8 @@ function bindMusicCreate() {
       if (!nTags && raw.trim()) issues.push(['bad', '整首 没有 任何 段落 标记']);
       const op = (raw.match(/[(（]/g) || []).length, cp = (raw.match(/[)）]/g) || []).length;
       if (op !== cp) issues.push(['bad', '括号 没 闭合 (' + op + ' 开 / ' + cp + ' 闭) —— 说明 会 被 当 歌词 唱出来']);
-      const badVoice = [];
-      (raw.match(/\[[^\]]{1,60}｜([^｜\n\]]{1,40})\]/g) || []).forEach(m => {
-        const tail = (m.split('｜')[1] || '').replace(/\]\s*$/, '');
-        tail.split(/[｜|丨·\/、,\s]+/).forEach(w => {
-          w = w.trim();
-          if (w && !VOICE_OK.some(v => w.includes(v) || v.includes(w)) && !badVoice.includes(w)) badVoice.push(w);
-        });
-      });
-      if (badVoice.length) issues.push(['warn', '标签 ｜ 后 有 认 不出 的 词: ' + badVoice.join(' / ')]);
+      // ⚠ ｜ 后 认不出 的 词 **不 报** —— 后端 本来 就 把 它们 原样 带进 提示词
+      //   (music_workbench: 认不出 的 词 -> 这段 的 风格 补充), 报 出来 会 误导.
       return { issues, nTags };
     }
 
