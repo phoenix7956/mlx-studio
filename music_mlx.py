@@ -523,7 +523,8 @@ def _compose_prompt(prompt, bpm=None, keyscale=None, language=None, structure=No
 
 def generate(prompt, lyrics="", duration=60.0, instrumental=False,
              bpm=None, keyscale=None, language=None, model_id=None, timeout=1800,
-             seed=None, steps=None, structure=None):
+             seed=None, steps=None, structure=None,
+             reference_audio=None, audio_cover_strength=None, voice=None):
     """出 一首歌. 返回 (路径 或 None, 说明).
 
     引擎 挂 了 / 权重 不 在 -> 返回 (None, 原因), 由 上层 决定 降级.
@@ -570,6 +571,20 @@ def generate(prompt, lyrics="", duration=60.0, instrumental=False,
     if seed is not None:
         # 固定 seed -> 同一首歌可复现（引擎侧同时播种 5Hz LM 的全局随机源）
         options["seed"] = int(seed)
+    # —— 参考音频 (cover) —— 「曲不换 只换词」 的 正解:
+    #   ACE-Step 的 audio-to-audio: 前 (steps × cover_strength) 步 用 参考音频 的 codes 引导,
+    #   后面 自由生成 -> 旋律/和声/编曲 跟 参考, 人声 唱 新词.
+    #   ⚠ 只 ACE-Step 这条 路 有 (acemusic 的 --cover 要 装 SheetSage2, 本机 没有).
+    if voice:
+        # 音色预设 (低沉男声/清亮女声/合唱 …) —— 引擎级, 比 提示词 硬
+        options["voice"] = str(voice)
+    if reference_audio:
+        options["reference_audio"] = str(reference_audio)
+        try:
+            options["audio_cover_strength"] = float(
+                audio_cover_strength if audio_cover_strength is not None else 0.85)
+        except (TypeError, ValueError):
+            options["audio_cover_strength"] = 0.85
     # 步数 —— **只** MiniMax Music3 吃 (Music3 的 步数 直接 决定 出歌 快慢:
     # 30 步 = 最 慢, 少 给 几步 就 快 一大截). ACE 那边 的 options 是 白名单,
     # 多 传 一个 steps 键 它 会 直接 报 "unknown options" —— 所以 不能 无脑 加.

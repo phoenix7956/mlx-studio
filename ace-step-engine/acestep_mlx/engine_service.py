@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 
 from acestep_mlx import models
 from acestep_mlx.protocol import Emitter, serve
-from acestep_mlx.recipe import (PRESETS, SEED_MAX, UPSTREAM_FORMAT, Options, Plan, Preset,
+from acestep_mlx.recipe import (PRESETS, SEED_MAX, UPSTREAM_FORMAT, VOICE_PRESETS, Options, Plan, Preset,
                                 parse_options, plan_request, song_folder)
 
 # DiT 权重目录名（相对 <project>/checkpoints/）。
@@ -161,6 +161,12 @@ class LeanEngine:
         else:
             text = self._text_from_lm(prompt, plan, report_phase)
             sources = plan.sources
+        # 音色预设 (低沉男声/清亮女声/合唱 …) —— 拼进 caption, 让 LM/DiT 照 着 唱
+        if opts.voice:
+            _vd = VOICE_PRESETS.get(opts.voice.strip(), opts.voice.strip())
+            if _vd:
+                text["caption"] = (text["caption"].rstrip() + ", " + _vd).strip()
+                text["voice"] = opts.voice
         report_phase("composing")
 
         def progress(value, *_args, **_kwargs):
@@ -174,7 +180,20 @@ class LeanEngine:
             bpm=text["bpm"], keyscale=text["keyscale"] or "", duration=text["duration"],
             vocal_language=text["language"] or "unknown", thinking=True,
             use_cot_caption=not (plan.literal or plan.like), enable_normalization=False,
+            # 2026-12-24: **不要** 关掉 use_cot_language ——
+            #   LM 在 CoT 阶段 写 歌词 时, 是 按 它 选 的 语言 写 罗马拼音 的
+            #   ("[zh] wu2 liao2 ..." / 粤语 则 是 "[yue] ...").
+            #   关掉 它 = LM 没机会 选 粤语 = 永远 只能 写 [zh] 普通话 音素.
+            #   指定 了 语言 时, 让 LM 的 约束 解码 锁 住 那个 语言 即可 (由 user_metadata 传下去).
+            use_cot_language=True,
         )
+        # 参考音频 (cover) —— 「曲不换 只换词」: 前 (步数 × strength) 步 用 参考 的 codes 引导
+        if opts.reference_audio:
+            params = replace(params,
+                            reference_audio=str(opts.reference_audio),
+                            audio_cover_strength=float(
+                                opts.audio_cover_strength
+                                if opts.audio_cover_strength is not None else 0.85))
         # The seed is drawn here and passed fixed: with use_random_seed=True upstream records
         # the LM's seed but lets the DiT draw another one, so song.json would name a seed
         # that does not reproduce the song.

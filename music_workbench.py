@@ -752,6 +752,9 @@ def generate(payload, out_dir=None, timeout=1200):
                         # 前奏/间奏/尾奏 各 多少 秒 —— 引擎 没 这 个 输入, 只能 写进 提示词.
                         # ⚠ 只 在 歌词 里 真的 有 对应 标记 时 才 给 (否则 会 凭空 多 一 段).
                         structure=struct_secs if _md_has_struct(lyrics) else None,
+                        reference_audio=payload.get("reference_audio") or None,
+                        voice=payload.get("voice") or None,
+                        audio_cover_strength=payload.get("audio_cover_strength"),
                         timeout=timeout)
                 if path:
                     path = _stage_audio(path, title)

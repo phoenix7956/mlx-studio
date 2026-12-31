@@ -36,6 +36,9 @@ class Preset:
 PRESETS = {
     "mini": Preset("mini", "acestep-5Hz-lm-0.6B", default_duration=30.0, max_duration=480.0),
     "laptop": Preset("laptop", "acestep-5Hz-lm-0.6B", default_duration=30.0, max_duration=30.0),
+    # 2026-12-17 加: 1.7B 排曲 LM (同上游默认)。排曲/分段的 LM 更大 ⇒
+    # 结构规划更细, 中文尤其明显。
+    "mini17": Preset("mini17", "acestep-5Hz-lm-1.7B", default_duration=30.0, max_duration=480.0),
 }
 # Upstream always writes this; MP3 is made from it by audio_export.
 UPSTREAM_FORMAT = "wav32"
@@ -46,6 +49,17 @@ LYRICS_MAX = 4000
 SEED_MAX = 2**32 - 1
 _SONG_NAME = re.compile(r"^\d{8}-\d{6}-[0-9a-z-]{1,8}$")
 
+
+VOICE_PRESETS: Dict[str, str] = {
+    "低沉男声": "低沉磁性男声, 胸腔共鸣, 略带沙哑",
+    "清亮女声": "清亮女声, 明亮通透, 气息干净",
+    "少年声": "少年声线, 清冽少年感, 干净",
+    "说唱男声": "说唱男声, 节奏感强, 咬字利落",
+    "御姐女声": "成熟女声, 醇厚御姐音, 磁性",
+    "少年女声": "少女声线, 清甜软糯, 元气",
+    "烟嗓男声": "烟嗓男声, 沙哑颗粒感, 低沉",
+    "合唱": "男女声部合唱, 多层声部, 和声",
+}
 
 @dataclass(frozen=True)
 class Options:
@@ -58,6 +72,18 @@ class Options:
     like: Optional[str] = None  # folder name of a song to make another version of
     lyrics: Optional[str] = None  # the user's own lyrics, sung as written
     seed: Optional[int] = None  # fixed seed (reproducible A/B); None: random
+    # 2026-12-24 加: 强制 的 人声 语言 (yue / zh / en …).
+    #   为啥 要: 引擎 自己 猜 语言 靠 的 是 **功能词** (the/of/是/的), 而且 只 认
+    #   拉丁 字母 —— 中文/粤语 歌词 一个 都 命中 不了, 只能 交给 排曲 LM 猜.
+    #   猜成 普通话, 粤语 就 唱 成 「怪腔」, 听 起来 就 是 「吃词」.
+    #   这里 让 界面 选 的 语言 直接 生效.
+    language: Optional[str] = None  # None: 照旧 让 它 自己 猜
+    # 参考音频 (cover) —— 「曲不换 只换词」 的 正解:
+    #   ACE-Step 底层 有 audio-to-audio: 前 (步数 × audio_cover_strength) 步 用
+    #   参考音频 的 codes 引导, 后面 自由生成 -> 旋律/和声/编曲 跟 参考, 人声 唱 新词.
+    voice: Optional[str] = None  # 音色预设名 (VOICE_PRESETS key) 或自由描述
+    reference_audio: Optional[str] = None  # 参考音频路径
+    audio_cover_strength: Optional[float] = None  # 0.0~1.0 (风格转移 0.2, 换词保曲 0.85~1.0)
 
 
 @dataclass(frozen=True)
@@ -93,6 +119,11 @@ def parse_options(raw: Optional[Dict[str, Any]], preset: Preset) -> Options:
     if unknown:
         raise ValueError(f"unknown options {sorted(unknown)}")
     opts = Options(**raw)
+    if opts.language is not None:
+        if not isinstance(opts.language, str):
+            raise ValueError("language must be a string")
+        lang = opts.language.strip().lower()
+        opts = replace(opts, language=lang or None)
     if not isinstance(opts.literal, bool):
         raise ValueError("literal must be true or false")
     if opts.vocals is not None and not isinstance(opts.vocals, bool):
@@ -122,6 +153,20 @@ def parse_options(raw: Optional[Dict[str, Any]], preset: Preset) -> Options:
         if opts.like is not None:
             raise ValueError("like reuses that song's lyrics; give one or the other")
         opts = replace(opts, lyrics=opts.lyrics.strip())
+    if opts.voice is not None and not isinstance(opts.voice, str):
+        raise ValueError("voice must be a string")
+    if opts.reference_audio is not None:
+        if not isinstance(opts.reference_audio, str) or not opts.reference_audio.strip():
+            raise ValueError("reference_audio must be a non-empty path")
+        if not os.path.isfile(opts.reference_audio):
+            raise ValueError("reference_audio not found: %s" % opts.reference_audio)
+    if opts.audio_cover_strength is not None:
+        try:
+            _acs = float(opts.audio_cover_strength)
+        except (TypeError, ValueError):
+            raise ValueError("audio_cover_strength must be a number")
+        if not 0.0 <= _acs <= 1.0:
+            raise ValueError("audio_cover_strength must be between 0.0 and 1.0")
     return opts
 
 
@@ -139,7 +184,10 @@ def plan_request(prompt: str, opts: Options, preset: Preset) -> Plan:
         "bpm": "prompt" if bpm is not None else "lm",
         "keyscale": "prompt" if keyscale is not None else "lm",
     }
-    language = lyrics_language(opts.lyrics) if opts.lyrics is not None else None
+    # 强制 的 语言 优先; 没 强制 才 让 规则 (功能词) 猜.
+    language = opts.language
+    if language is None and opts.lyrics is not None:
+        language = lyrics_language(opts.lyrics)
     if opts.lyrics is not None:
         sources["lyrics"] = "user"
         sources["language"] = "lyrics" if language else "lm"
