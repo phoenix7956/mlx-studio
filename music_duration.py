@@ -293,7 +293,10 @@ def _text_stats(lines, tempo=1.0):
     sec = (cjk / ZH_CHARS_PER_SEC + syl / ZH_CHARS_PER_SEC
            + words / EN_WORDS_PER_SEC) / max(0.1, tempo)
     breaths = _breath_units(text)
-    sec += breaths * LINE_BREATH_S
+    # ⚠ 换气 也 跟 BPM 走 —— 慢歌 换气 也 久 (唱得 慢 -> 气 拉得 长).
+    #   原来 是 固定 0.6 秒, 慢歌 这里 少 给 了 (12-31 老板 指出: BPM 76 唱 不完,
+    #   而 88 唱 得 完 —— 差 的 就是 这 部分).
+    sec += breaths * LINE_BREATH_S / max(0.1, tempo)
     return sec, cjk, syl, words, breaths
 
 
@@ -354,7 +357,7 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
     if instrumental:
         # 纯音乐: 每 段 一 个 器乐 块
         n = max(1, len(sections))
-        total = n * 8.0
+        total = n * 8.0 / max(0.1, tempo)
         base = {"sections": n, "lines": 0, "chars": 0, "words": 0, "lang": "inst",
                 "basis": "纯音乐 · %d 段 × 8 秒" % n}
     else:
@@ -382,7 +385,7 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
                 sec = secs.get(kind, fixed)
                 if voiced:
                     vsec, c, syl, w, br = _text_stats(voiced, tempo)
-                    sec = max(sec, vsec, MIN_SECTION_S)
+                    sec = max(sec, vsec, MIN_SECTION_S / max(0.1, tempo))
                     vocal_s += sec
                     n_lines += len(voiced)
                     n_cjk += c
@@ -390,12 +393,12 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
                     n_words += w
                     n_breaths += br
                 else:
-                    sec = max(sec, MIN_SECTION_S)
+                    sec = max(sec, MIN_SECTION_S / max(0.1, tempo))
             elif not voiced:
                 continue          # 空 段落 (只有 标记) 不 算
             else:
                 sec, c, syl, w, br = _text_stats(voiced, tempo)
-                sec = max(MIN_SECTION_S, sec)
+                sec = max(MIN_SECTION_S / max(0.1, tempo), sec)
                 vocal_s += sec
                 n_lines += len(voiced)
                 n_cjk += c
@@ -405,7 +408,7 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
             if kind in ("inst", "intro", "outro"):
                 slot = struct_agg.setdefault(kind, [0, sec])
                 slot[0] += 1
-            total += sec + SECTION_GAP_S
+            total += sec + SECTION_GAP_S / max(0.1, tempo)
         if total <= 0:
             return float(default_s), {"sections": len(sections), "lines": 0, "chars": 0,
                                       "words": 0, "lang": "-", "basis": "没 歌词, 用 默认"}
