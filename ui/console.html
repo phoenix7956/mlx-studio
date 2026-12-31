@@ -767,6 +767,7 @@ button.generate{width:100%;margin-top:16px;display:inline-flex;align-items:cente
 .mus-guide-tags span.chip:hover{background:var(--accent);color:#fff}
 .mus-guide-copy{display:flex;align-items:center;gap:8px;padding:7px 8px;border-bottom:1px solid var(--sep)}
 .mus-guide-copy .field-note{font-size:.7rem}
+.mus-guide-lbl{font-size:.68rem;color:var(--text-2);margin:4px 0 2px}
 .mus-guide-ol{margin:0;padding-left:16px;font-size:.72rem;line-height:1.7;color:var(--text-2)}
 .mus-guide-skel{font-size:.72rem;line-height:1.75;color:var(--text);background:var(--bg-3);
   padding:7px 9px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
@@ -5579,8 +5580,10 @@ function bindMusicCreate() {
           '</table>') +
         sec('曲风 骨架 · 点一下 套用', '<div class="mus-guide-tpls">' +
           TPLS.map((t, i) => '<button type="button" class="chip" data-tpl="' + i + '" title="' + esc(t[2]) + '">' + esc(t[0]) + '</button>').join('') + '</div>') +
-        sec('标签 · 点一下 插入', '<div class="mus-guide-tags">' +
-          TAGS.map(t => '<span class="chip" data-tag="' + t[0] + '" title="' + t[1] + ' · 写 ' + t[3] + ' · ' + (t[2] === 'inst' ? '下面留空' : '下面写词') + '">[' + t[0] + ']</span>').join('') + '</div>') +
+        sec('段落名 · 点一下 插入', '<div class="mus-guide-lbl">器乐段 · 下面留空</div><div class="mus-guide-tags">' +
+          TAGS.filter(t => t[2] === 'inst').map(t => '<span class="chip" data-tag="' + t[0] + '" title="' + t[1] + ' · 写 0 行">[' + t[0] + ']</span>').join('') + '</div>' +
+          '<div class="mus-guide-lbl">唱段 · 下面写词</div><div class="mus-guide-tags">' +
+          TAGS.filter(t => t[2] === 'vocal').map(t => '<span class="chip" data-tag="' + t[0] + '" title="' + t[1] + ' · 写 ' + t[3] + '">[' + t[0] + ']</span>').join('') + '</div>') +
         sec('人声 ｜ · 点一下 插入', '<div class="mus-guide-tags">' +
           VOICE_TAGS.map(v => '<span class="chip" data-voice="' + esc(v) + '" title="放在 标签 后面">｜' + esc(v) + '</span>').join('') + '</div>') +
         sec('制作说明 ( ) · 点一下 插入', '<div class="mus-guide-tags">' +
