@@ -236,6 +236,21 @@ def _tag_kind(tag):
     return ("vocal", None)
 
 
+def has_structure_tags(lyrics):
+    """歌词 里 有 没有 器乐段 标记 ([Intro] / [Instrumental] / [Outro] ...).
+
+    界面 那 三个 「前奏/间奏/尾奏 多少 秒」 只 在 歌词 里 真 有 这 类 标记 时
+    才 有 意义 —— 引擎 没 这 个 输入, 秒数 是 **写进 提示词** 让 LM 自己 分 的.
+    """
+    for raw in (lyrics or "").splitlines():
+        tag = _detect_tag(raw.strip())
+        if tag:
+            kind, _fixed = _tag_kind(tag)
+            if kind in ("intro", "inst", "outro"):
+                return True
+    return False
+
+
 def tempo_factor(bpm=None):
     """BPM -> 语速 系数 (1.0 = 120 BPM). 慢歌 系数 小, 字 唱 得 慢, 时长 要 得 多."""
     if not bpm:
@@ -358,8 +373,24 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
                 sec = imp["sec"]          # 我们 补 的 段落 -> 按 界面 调 的 秒数 算
             elif kind == "inst":
                 sec = secs.get("inst", fixed)     # 歌词里 写 的 [Instrumental] -> 界面 的 秒数
-            elif kind in ("intro", "outro") and not voiced:
-                sec = secs.get(kind, fixed)       # 歌词里 写 的 [Intro]/[Outro] -> 界面 的 秒数
+            elif kind in ("intro", "outro"):
+                # [Intro] / [Outro] 是 **器乐段 的 标记** —— 前奏 完了 才 唱词.
+                #   段里 没 词 -> 就是 界面 填 的 秒数 (纯器乐);
+                #   段里 有 词 -> vocal intro/outro (人声 前奏): 词 唱 完 为准,
+                #     但 **不 少于** 界面 填 的 秒数 —— 词 多 了 宁可 长 一点,
+                #     也 别 截 掉 词 (踩坑 272 批: 时长 给 少 了 末段 直接 丢).
+                sec = secs.get(kind, fixed)
+                if voiced:
+                    vsec, c, syl, w, br = _text_stats(voiced, tempo)
+                    sec = max(sec, vsec, MIN_SECTION_S)
+                    vocal_s += sec
+                    n_lines += len(voiced)
+                    n_cjk += c
+                    n_syl += syl
+                    n_words += w
+                    n_breaths += br
+                else:
+                    sec = max(sec, MIN_SECTION_S)
             elif not voiced:
                 continue          # 空 段落 (只有 标记) 不 算
             else:
@@ -371,7 +402,7 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
                 n_syl += syl
                 n_words += w
                 n_breaths += br
-            if kind == "inst" or (kind in ("intro", "outro") and not voiced):
+            if kind in ("inst", "intro", "outro"):
                 slot = struct_agg.setdefault(kind, [0, sec])
                 slot[0] += 1
             total += sec + SECTION_GAP_S

@@ -66,7 +66,7 @@ def _mm3_service_path():
 MM3_SERVICE = _mm3_service_path()
 MM3_SONGS_DIR = os.environ.get("MM3_SONGS", os.path.join(HOME_DIR, ".ours/music3-songs"))
 
-# — ACE Music V1 Flash — 官方 acemusic CLI 的 MLX 后端, 走 它 自己的 本地 service.
+# —— ACE Music V1 Flash —— 官方 acemusic CLI 的 MLX 后端, 走 它 自己的 本地 service.
 ACEMUSIC_BIN = os.environ.get("ACEMUSIC_BIN", os.path.join(HOME_DIR, ".local/bin/acemusic"))
 ACEMUSIC_DIR = os.environ.get("ACEMUSIC_DIR", os.path.join(HOME_DIR, ".local/share/acemusic"))
 ACEMUSIC_SONGS_DIR = os.environ.get("ACEMUSIC_SONGS", os.path.join(HOME_DIR, ".ours/acemusic-songs"))
@@ -477,8 +477,15 @@ def _stop_locked():
     return True
 
 
-def _compose_prompt(prompt, bpm=None, keyscale=None, language=None):
-    """引擎 从 提示词 里 解析 BPM / 调式 —— 我们 把 UI 上 选 的 并 进去."""
+def _compose_prompt(prompt, bpm=None, keyscale=None, language=None, structure=None):
+    """引擎 从 提示词 里 解析 BPM / 调式 —— 我们 把 UI 上 选 的 并 进去.
+
+    结构 秒数 (前奏/间奏/尾奏 各 多少 秒) 也 走 这 条 路:
+      引擎 (ACE-Step MLX) **没有** 「段落 秒数」 这种 输入 —— 它 只 认
+      歌词 里 的 段落 标记 + 总 时长, 各 段 多长 由 LM 读 提示词 自己 分.
+      所以 想 让 「前奏 6 秒」 真 生效, 就 得 **写进 提示词** 让 LM 知道
+      (跟 BPM / 调性 一样 —— 都是 并 进 caption).
+    """
     p = (prompt or "").strip()
     if bpm:
         try:
@@ -491,12 +498,32 @@ def _compose_prompt(prompt, bpm=None, keyscale=None, language=None):
         k = str(keyscale).strip()
         if k and k.lower() not in p.lower():
             p = "%s, key %s" % (p, k)
+    if structure:
+        def _sec(k):
+            try:
+                return float(structure.get(k) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        bits = []
+        for k, label in (("intro", "instrumental intro"),
+                         ("inst", "interlude"), ("outro", "outro")):
+            v = _sec(k)
+            if v > 0:
+                bits.append("a %d-second %s" % (int(round(v)), label))
+        if bits:
+            # ⚠ 引擎 (ACE-Step MLX) **没有** 「段落 秒数」 这种 输入 —— Plan 里 只有 总时长,
+            #   各 段 多长 由 DiT 读 歌词 标记 + 这 段 提示 自己 分. 所以 这里 只能 **软 提示**,
+            #   写 成 自然语言 (比 "structure: intro 12s" 这种 机器味 更 容易 被 DiT 理解).
+            #   ⚠ 想要 **精确** 控制 前奏 多长, 目前 **做不到** —— 硬 旋钮 只有 「总时长」 和
+            #   歌词 里 的 段落 标记.
+            p = "%s, with %s" % (p, ", ".join(bits))
     return p
 
 
 def generate(prompt, lyrics="", duration=60.0, instrumental=False,
              bpm=None, keyscale=None, language=None, model_id=None, timeout=1800,
-             seed=None, steps=None):
+             seed=None, steps=None, structure=None):
     """出 一首歌. 返回 (路径 或 None, 说明).
 
     引擎 挂 了 / 权重 不 在 -> 返回 (None, 原因), 由 上层 决定 降级.
@@ -546,7 +573,7 @@ def generate(prompt, lyrics="", duration=60.0, instrumental=False,
         if lang and lang not in ("unknown", "auto", "follow"):
             options["language"] = lang
     req = {"id": uuid.uuid4().hex, "cmd": "generate",
-           "prompt": _compose_prompt(prompt, bpm, keyscale, language),
+           "prompt": _compose_prompt(prompt, bpm, keyscale, language, structure),
            "options": options}
     # ⚠ 全局 GPU 排他 —— 出歌 的 GPU 活儿 跑 在 **子进程** 里 (engine_service),
     #   不 拿 这 把 跨进程 锁 的话, 它 会 和 视频/图片 **同时** 抢 GPU.

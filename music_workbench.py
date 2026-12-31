@@ -484,6 +484,15 @@ def _dur_reason(info):
         return info.get("capped") or ""
 
 
+def _md_has_struct(lyrics):
+    """歌词 里 有 没有 器乐段 标记 ([Intro]/[Instrumental]/[Outro] ...)"""
+    try:
+        import music_duration as MD
+        return MD.has_structure_tags(lyrics)
+    except Exception:
+        return False
+
+
 def _audio_out_path(out_dir, title, ext):
     """成品 落 盘 的 路径 —— 有 歌名 就 用 歌名.
 
@@ -699,6 +708,9 @@ def generate(payload, out_dir=None, timeout=1200):
                         bpm=payload.get("bpm"), keyscale=_ks or payload.get("keyscale"),
                         language=payload.get("vocal_language"), model_id=ours_model,
                         seed=seed, steps=payload.get("steps"),
+                        # 前奏/间奏/尾奏 各 多少 秒 —— 引擎 没 这 个 输入, 只能 写进 提示词.
+                        # ⚠ 只 在 歌词 里 真的 有 对应 标记 时 才 给 (否则 会 凭空 多 一 段).
+                        structure=struct_secs if _md_has_struct(lyrics) else None,
                         timeout=timeout)
                 if path:
                     path = _stage_audio(path, title)
