@@ -5541,22 +5541,27 @@ function bindMusicCreate() {
       rows.map(r => '<tr><td><code>[' + r[0] + ']</code></td><td>' + r[1] + '</td><td>' + r[2] + '</td></tr>').join('') + '</table>';
     menu.innerHTML =
       '<div class="mus-guide-head">标记 说「这段是什么」，括号 说「这段怎么演」；行数均衡，引擎 才分得匀。</div>' +
-      sec('能标什么 · 一览', '<table class="mus-guide-tbl"><tr><th>标什么</th><th>怎么写</th><th>效果</th></tr>' +
-        '<tr><td>段落结构</td><td><code>[Verse 1]</code></td><td>段落性质 + 时长怎么分</td></tr>' +
-        '<tr><td>谁唱 / 唱法</td><td><code>[Chorus｜男声 低沉]</code></td><td>引擎一定收到</td></tr>' +
-        '<tr><td>语言</td><td><code>｜粤语</code></td><td>发音语言</td></tr>' +
-        '<tr><td>乐器 / 编制</td><td><code>(guitar arpeggio)</code></td><td>这段怎么演</td></tr>' +
-        '<tr><td>段落动态</td><td><code>(building intensity)</code></td><td>情绪走向</td></tr>' +
-        '<tr><td>纯器乐段</td><td><code>[Instrumental]</code> 留空</td><td>这段没人声</td></tr>' +
-        '<tr><td>整首音色</td><td>引擎 voice 预设</td><td>整首的声线</td></tr>' +
-        '<tr><td>速度 / 拍号 / 调</td><td>界面上填</td><td>BPM / 拍号 / 调性</td></tr>' +
-        '<tr><td>总时长</td><td>界面上填</td><td><b>硬指标</b>，给短了唱不完</td></tr>' +
-        '</table><div class="mus-guide-p" style="margin-top:5px">三层 可以 叠着 用：<code>[Chorus｜男女粤语和声对唱]</code> 下面 再写 <code>(full band, bright brass)</code> 完全 没问题。</div>') +
-      sec('标准 结构 骨架 (照 着 填 词)', '<div class="mus-guide-skel">' +
-        '[Intro]<br>[Verse 1]<br>[Pre-Chorus]<br>[Chorus]<br>[Verse 2]<br>' +
-        '[Pre-Chorus]<br>[Chorus]<br>[Bridge]<br>[Chorus]<br>[Outro]' +
-        '</div><div class="mus-guide-p" style="margin-top:4px">Intro / Outro 留空 · Verse 与 Chorus 各 4~6 行 · Pre-Chorus 2~4 行 · Bridge 4 行。' +
-        '「段落」按钮 里 还有 精简 7 段 / 副歌直起 / 蓄力 / 带过门 等 变体。</div>') +
+      sec('标准写法 · 照 这一份 写', '<div class="mus-guide-skel">' +
+        '<b>[Intro]</b>　　　 留空　　　　　· 可标 (乐器)　　 器乐前奏<br>' +
+        '<b>[Verse 1]</b>　　 4~6 行　　　　　　　　　　　 叙事，讲故事<br>' +
+        '<b>[Pre-Chorus]</b>　2~4 行　　　　　　　　　　　 蓄力往上推<br>' +
+        '<b>[Chorus]</b>　　　4~6 行　· ｜谁唱 ｜唱法　　　　记忆点<br>' +
+        '<b>[Verse 2]</b>　　 4~6 行　　　　　　　　　　　 第二段叙事<br>' +
+        '<b>[Pre-Chorus]</b>　2~4 行　　　　　　　　　　　 第二次蓄力<br>' +
+        '<b>[Chorus]</b>　　　4~6 行　· ｜谁唱 ｜唱法　　　　词跟第一次一样<br>' +
+        '<b>[Bridge]</b>　　　4 行　　· ｜低沉　　　　　　 转调 / 换视角<br>' +
+        '<b>[Chorus]</b>　　　4~6 行　· ｜谁唱 ｜唱法　　　　这次可升调 / 加和声<br>' +
+        '<b>[Outro]</b>　　　 留空 或 2~4 行 · 可标 (乐器)　器乐收尾' +
+        '</div>' +
+        '<table class="mus-guide-tbl" style="margin-top:6px"><tr><th>写法</th><th>写在哪</th><th>标什么</th><th>例子</th></tr>' +
+        '<tr><td><code>[Chorus]</code></td><td>行首，单独一行</td><td>段落结构（只能英文）</td><td><code>[Verse 1]</code></td></tr>' +
+        '<tr><td><code>｜男声 低沉</code></td><td>标签<b>后面</b></td><td>谁唱 / 唱法 / 语言</td><td><code>[Chorus｜男女粤语和声对唱]</code></td></tr>' +
+        '<tr><td><code>(guitar…)</code></td><td>段落<b>里面</b></td><td>乐器 / 编制 / 动态</td><td><code>(full band)</code></td></tr>' +
+        '</table>' +
+        '<div class="mus-guide-p" style="margin-top:5px"><b>能</b>：每段谁唱唱法语言（｜可叠多个）· 每段乐器编制动态（括号自由写，中英文都行）· 纯器乐段（标记+留空）· 段落顺序随便<br>' +
+        '<b>不能</b>：段落时长（<code>[outro 6s]</code> 会被唱出来）· 中文标记（<code>[副歌]</code> 引擎看不懂）· 标记里写词 · 括号没闭合<br>' +
+        '<b>最容易忽略</b>：副歌重复三次词要一样 · 各段行数别差太远（最长 ≤ 最短×2）· 括号里的字不会被唱出来，放心写</div>' +
+        '<div class="mus-guide-p">其它骨架：精简 7 段 / 副歌直起 / 蓄力(Pre+Hook) / 带过门 / 纯器乐 —— 「段落」按钮 里 直接套用。</div>') +
       sec('器乐段 · 下面留空', tagRows([
         ['intro', '前奏', '0'], ['instrumental', '器乐段', '0'], ['interlude', '间奏', '0'],
         ['break', '停顿段', '0'], ['drop', '爆点段', '0'], ['outro', '尾奏', '0'],
