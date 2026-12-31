@@ -19,6 +19,9 @@ import re
 
 _HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _TOKEN = re.compile(r"(\[[^\]]*\]|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)")
+# 括号 里 的 是 **制作说明** (乐器/风格 标注) —— 原样 保留, 别 转 粤拼
+#   (转 了 反而 让 引擎 看 不懂 那是 说明 还是 词).
+_ANNOT = re.compile(r"[(（][^)\n]*[)）]")
 
 # 说话人 标签 (男：/ 女：/ 合：) —— ACE 没有 人声 标签, 它 会 把 「男」 当 词 唱 出来.
 # 所以 剥 掉 (信息 落到 提示词 的 人声计划 里), 只 记录 给 调用方.
@@ -164,6 +167,12 @@ def romanize_lyrics(lyrics, warn_unknown=True):
     out_lines = []
     for lineno, raw in enumerate(lyrics.splitlines(), 1):
         line = raw
+        # 括号 说明 先 摘 出来 保护, 转 完 再 放回 (里面 的 汉字 不 转)
+        annots = []
+        def _stash(m):
+            annots.append(m.group(0))
+            return "@@ANNOT%d@@" % (len(annots) - 1)
+        line = _ANNOT.sub(_stash, line)
         # 说话人 标签 -> 剥 掉 (记录 下来)
         def _sp(m):
             speakers.append({"label": m.group(2), "line": lineno})
@@ -187,7 +196,10 @@ def romanize_lyrics(lyrics, warn_unknown=True):
                     _unknown.append(ch)
             return jy
 
-        out_lines.append(_TOKEN.sub(_rep, line))
+        line = _TOKEN.sub(_rep, line)
+        if annots:
+            line = re.sub(r"@@ANNOT(\d+)@@", lambda m: annots[int(m.group(1))], line)
+        out_lines.append(line)
     out = "\n".join(out_lines)
     report = {
         "ok": True,

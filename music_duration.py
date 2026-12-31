@@ -82,6 +82,16 @@ _ENWORD = re.compile(r"[A-Za-z']+")
 #   速度 按 汉字 算 (不是 按 英文单词 算) —— 否则 时长 会 撑 大 一倍多.
 _SYLLABLE = re.compile(r"[A-Za-z]{1,6}[1-6]\b")
 
+# 括号 里 的 是 **制作说明** (给 模型 看 的: 用 什么 乐器 / 什么 风格),
+#   不是 歌词 —— 引擎 会 读 它 (实测 2026-12-31: 括号 里 的 字 **不会** 被 唱出来),
+#   但 估算 时 不能 把 它 当 词 算进 字数 / 换气.
+_ANNOT_RE = re.compile(r"[(（][^)\n]*[)）]")
+
+
+def strip_annotations(text):
+    """去掉 括号 里 的 制作说明 —— 留 歌词 本体."""
+    return _ANNOT_RE.sub(" ", text or "")
+
 
 def _split_sections(lyrics):
     """歌词 -> [(段落标记 或 None, [行, ...]), ...]"""
@@ -284,7 +294,9 @@ def bpm_from_prompt(prompt=""):
 
 def _text_stats(lines, tempo=1.0):
     """一行 文字 的 唱 时长 + 字数/词数 + 换气 次数"""
-    text = " ".join(l for l in lines if l)
+    # ⚠ 括号 里 的 制作说明 (乐器/风格 标注) **不 是 歌词** —— 不 计入 字数/换气.
+    #   引擎 会 读 它 并 按 它 演奏, 但 歌 里 不 会 唱 出 来.
+    text = strip_annotations(" ".join(l for l in lines if l))
     cjk = len(_CJK.findall(text))
     syl = len(_SYLLABLE.findall(text))
     words = len(_ENWORD.findall(text))
@@ -370,7 +382,9 @@ def estimate(lyrics="", instrumental=False, bpm=None, min_s=MIN_S, max_s=240.0,
         n_breaths = 0.0
         for sidx, (tag, lines) in enumerate(sections):
             kind, fixed = _tag_kind(tag)
-            voiced = [l for l in lines if l.strip()]
+            # 只 含 括号 说明 的 行 不算 唱词 —— [Intro] 下面 只 写 (guitar arpeggio)
+            #   仍然 是 器乐 前奏 (不是 vocal intro).
+            voiced = [l for l in lines if strip_annotations(l).strip()]
             imp = implicit.get(sidx)
             if imp is not None:
                 sec = imp["sec"]          # 我们 补 的 段落 -> 按 界面 调 的 秒数 算

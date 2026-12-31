@@ -5436,6 +5436,18 @@ function bindMusicCreate() {
     ];
     const tagBtn = (t, cn, kind, desc, lines) =>
       `<button type="button" class="chip" data-tag="${t}" title="${cn} · ${desc} · 建议 ${lines} · ${kind === 'inst' ? '下面留空' : '下面写词'}">[${t}]</button>`;
+    // 制作说明 速查 —— 写在 歌词 里 的 括号 里, 引擎 会 照 着 演, 但 **不会 唱出来**
+    const ANNOTS = [
+      ['(soft guitar arpeggio)', '柔和吉他琶音'],
+      ['(warm pad, no drums)', '暖铺底 · 不要鼓'],
+      ['(building drums, rising synth)', '鼓点渐入 · 合成器上行'],
+      ['(full band, bright brass)', '全乐队 · 明亮铜管'],
+      ['(stripped, vocal only)', '只留人声 · 去编制'],
+      ['(808 bass, dark minor key)', '808 低音 · 小调'],
+      ['(acapella)', '无伴奏'],
+      ['(fade out)', '渐弱收尾'],
+      ['(half time, heavy drums)', '半速 · 重鼓'],
+    ];
     const group = (title, kind, items) =>
       `<div class="mus-spec-row"><span class="mus-spec-title">${title}</span>` +
       items.map(x => tagBtn(x[0], x[1], x[2], x[3], x[4])).join('') + '</div>';
@@ -5446,6 +5458,10 @@ function bindMusicCreate() {
       '</div>' +
       group('器乐段 · 下面 留空', 'inst', TAGS.filter(x => x[2] === 'inst')) +
       group('唱段 · 下面 写词', 'vocal', TAGS.filter(x => x[2] === 'vocal')) +
+      '<div class="mus-spec-sub">制作说明 · 写在 歌词 里 的 括号 里</div>' +
+      '<div class="mus-spec-tpls">' +
+      ANNOTS.map((a, i) => `<button type="button" class="chip" data-annot="${i}" title="${esc(a[1])}">${esc(a[0])}</button>`).join('') +
+      '</div>' +
       '<div class="mus-spec-rules">标记 单独 一行 · 器乐段 留空 · 同一段落 每次 用 同一个 标记<br>各段 行数 别 差 太 多 —— 引擎 按 段落 分 时长, 某段 词 太 挤 就 会 唱 快 / 漏词</div>';
     btn.onclick = (e) => {
       e.stopPropagation();
@@ -5472,6 +5488,7 @@ function bindMusicCreate() {
     };
     $$('#mus-spec-menu button[data-tag]').forEach(b => b.onclick = () => put('[' + b.dataset.tag + ']'));
     $$('#mus-spec-menu button[data-tpl]').forEach(b => b.onclick = () => put(TPLS[+b.dataset.tpl][1], true));
+    $$('#mus-spec-menu button[data-annot]').forEach(b => b.onclick = () => put(ANNOTS[+b.dataset.annot][0]));
   })();
   // —— 歌词 体检: 按 标准 标签 规范 检查 ——
   (function () {
@@ -5514,8 +5531,10 @@ function bindMusicCreate() {
           continue;
         }
         if (line) {
-          if (cur) { curHas = true; curLines++; }
-          else issues.push(['warn', '有 歌词 没有 段落 标记 —— 模型 不知道 这 是 哪 一段']);
+          // 纯 括号 说明 的 行 不算 词 (跟 后端 估算 一致)
+          const bare = line.replace(/[(（][^)\n]*[)）]/g, '').trim();
+          if (cur) { if (bare) { curHas = true; curLines++; } }
+          else if (bare) issues.push(['warn', '有 歌词 没有 段落 标记 —— 模型 不知道 这 是 哪 一段']);
         }
       }
       flush();
@@ -5532,6 +5551,11 @@ function bindMusicCreate() {
           issues.push(['warn', '各段 行数 差 得 多 (' + mn + '~' + mx + ' 行) —— 词 多 的 那段 可能 被 挤 快 / 漏词']);
       }
       if (!nTags && (ta.value || '').trim()) issues.push(['bad', '整首 没有 任何 段落 标记']);
+      // 括号 没 闭合 -> 引擎 会 把 说明 当 歌词 唱出来
+      const raw = ta.value || '';
+      const openP = (raw.match(/[(（]/g) || []).length;
+      const closeP = (raw.match(/[)）]/g) || []).length;
+      if (openP !== closeP) issues.push(['bad', '括号 没 闭合 (' + openP + ' 开 / ' + closeP + ' 闭) —— 说明 会 被 当 歌词 唱出来']);
       if (!issues.length) {
         menu.innerHTML = '<div class="mus-check-ok">✓ 段落 标记 符合 规范 —— ' + nTags + ' 段</div>';
       } else {
