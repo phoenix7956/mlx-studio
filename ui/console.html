@@ -765,6 +765,8 @@ button.generate{width:100%;margin-top:16px;display:inline-flex;align-items:cente
 .mus-guide-tags{display:flex;flex-wrap:wrap;gap:3px}
 .mus-guide-tags span{font-size:.68rem;padding:1px 6px;border-radius:9px;background:var(--bg-3);color:var(--text-2)}
 .mus-guide-ol{margin:0;padding-left:16px;font-size:.72rem;line-height:1.7;color:var(--text-2)}
+.mus-guide-skel{font-size:.72rem;line-height:1.75;color:var(--text);background:var(--bg-3);
+  padding:7px 9px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .music-struct-secs label{flex-direction:row;align-items:center;gap:4px;font-size:.72rem;color:var(--text-2)}
 .music-struct-secs input[type=number]{width:50px;padding:2px 5px;font:inherit;font-size:.72rem;
   border-radius:5px;border:1px solid var(--sep);background:var(--bg-3);color:var(--text)}
@@ -2770,7 +2772,7 @@ function wireTemplateMenu(btnId, menuId, taId, list) {
   const btn = $('#' + btnId), menu = $('#' + menuId);
   if (!btn || !menu) return;
   menu.innerHTML = '<span class="image-menu-heading">入门模板</span>' + list.map(t =>
-    `<button type="button" role="menuitemradio" data-tpl="${esc(t[0])}" aria-checked="false" title="${esc(t[1].slice(0, 90))}">${esc(t[0])}</button>`).join('');
+    `<button type="button" role="menuitemradio" data-tpl="${esc(t[0])}" aria-checked="false" title="${esc(t[2] || t[1].slice(0, 90))}">${esc(t[0])}</button>`).join('');
   btn.onclick = (e) => {
     e.stopPropagation();
     const open = menu.hidden; menu.hidden = !open;
@@ -5413,12 +5415,19 @@ function bindMusicCreate() {
     ['说唱', 'boom bap trap, 808 bass, dark minor key, 140 bpm'],
   ]);
   wireTemplateMenu('mus-tpl2-btn', 'mus-tpl2-menu', 'mus-lyrics-in', [
-    ['标准结构', '[intro]\n[verse]\n[verse 2]\n[pre-chorus]\n[chorus]\n[bridge]\n[outro]'],
-    ['蓄力结构 (Pre + Hook)', '[verse]\n[pre-chorus]\n[hook]\n[verse 2]\n[bridge]\n[hook 2]\n[outro]'],
-    ['副歌 重复 (最常见)', '[verse]\n[chorus]\n[verse 2]\n[chorus]\n[bridge]\n[chorus]'],
-    ['带 器乐 过门', '[intro]\n[verse]\n[chorus]\n[instrumental]\n[verse 2]\n[chorus]\n[outro]'],
-    ['人声分配 (男/女/对唱)', '[Verse 1｜男声 粤语]\n[Pre 1｜女声 粤语]\n[Hook 1｜男女粤语和声对唱]\n[Verse 2｜女声 粤语]\n[Bridge｜男声 低沉沙哑 粤语]\n[Hook 2｜男女粤语和声对唱]\n[Outro｜双人轻哼收尾]'],
-    ['纯器乐', '[intro]\n[instrumental]\n[outro]'],
+    ['流行 · 标准 10 段', '[Intro]\n[Verse 1]\n[Pre-Chorus]\n[Chorus]\n[Verse 2]\n[Pre-Chorus]\n[Chorus]\n[Bridge]\n[Chorus]\n[Outro]',
+      'Intro 留空 · Verse 1: 4~6 行 · Pre-Chorus: 2~4 行 · Chorus: 4~6 行 · Verse 2: 4~6 行 · Pre-Chorus: 2~4 行 · Chorus: 4~6 行 · Bridge: 4 行 · Chorus: 4~6 行 · Outro: 留空 或 2~4 行'],
+    ['流行 · 精简 7 段', '[Intro]\n[Verse 1]\n[Pre-Chorus]\n[Chorus]\n[Verse 2]\n[Chorus]\n[Outro]',
+      'Verse 1: 4~6 行 · Pre-Chorus: 2~4 行 · Chorus: 4~6 行 · Verse 2: 4~6 行 · Chorus: 4~6 行'],
+    ['副歌 直起 (最常见)', '[Verse 1]\n[Chorus]\n[Verse 2]\n[Chorus]\n[Bridge]\n[Chorus]',
+      'Verse 1: 4~6 行 · Chorus: 4~6 行 · Verse 2: 4~6 行 · Chorus: 4~6 行 · Bridge: 4 行 · Chorus: 4~6 行'],
+    ['蓄力 (Pre + Hook)', '[Verse 1]\n[Pre-Chorus]\n[Hook]\n[Verse 2]\n[Bridge]\n[Hook 2]\n[Outro]',
+      'Verse 1: 4~6 行 · Pre-Chorus: 2~4 行 · Hook: 2~4 行 · Verse 2: 4~6 行 · Bridge: 4 行'],
+    ['带 器乐 过门', '[Intro]\n[Verse 1]\n[Chorus]\n[Instrumental]\n[Verse 2]\n[Chorus]\n[Outro]',
+      'Instrumental 留空 · Verse 1: 4~6 行 · Chorus: 4~6 行 · Verse 2: 4~6 行 · Chorus: 4~6 行'],
+    ['人声分配 (男/女/对唱)', '[Verse 1｜男声 粤语]\n[Pre 1｜女声 粤语]\n[Hook 1｜男女粤语和声对唱]\n[Verse 2｜女声 粤语]\n[Bridge｜男声 低沉沙哑 粤语]\n[Hook 2｜男女粤语和声对唱]\n[Outro｜双人轻哼收尾]',
+      '每段 4~6 行 · Hook 可 2~4 行 · 粤语 记得 勾「转粤拼」'],
+    ['纯器乐', '[Intro]\n[Instrumental]\n[Outro]', '器乐段 留空 · 提示词 里 写 风格'],
   ]);
   const enBtn = $('#mus-enhance');
   if (enBtn) enBtn.onclick = () => enhancePrompt('mus-prompt-in', 'mus-enhance');
@@ -5532,6 +5541,22 @@ function bindMusicCreate() {
       rows.map(r => '<tr><td><code>[' + r[0] + ']</code></td><td>' + r[1] + '</td><td>' + r[2] + '</td></tr>').join('') + '</table>';
     menu.innerHTML =
       '<div class="mus-guide-head">标记 说「这段是什么」，括号 说「这段怎么演」；行数均衡，引擎 才分得匀。</div>' +
+      sec('能标什么 · 一览', '<table class="mus-guide-tbl"><tr><th>标什么</th><th>怎么写</th><th>效果</th></tr>' +
+        '<tr><td>段落结构</td><td><code>[Verse 1]</code></td><td>段落性质 + 时长怎么分</td></tr>' +
+        '<tr><td>谁唱 / 唱法</td><td><code>[Chorus｜男声 低沉]</code></td><td>引擎一定收到</td></tr>' +
+        '<tr><td>语言</td><td><code>｜粤语</code></td><td>发音语言</td></tr>' +
+        '<tr><td>乐器 / 编制</td><td><code>(guitar arpeggio)</code></td><td>这段怎么演</td></tr>' +
+        '<tr><td>段落动态</td><td><code>(building intensity)</code></td><td>情绪走向</td></tr>' +
+        '<tr><td>纯器乐段</td><td><code>[Instrumental]</code> 留空</td><td>这段没人声</td></tr>' +
+        '<tr><td>整首音色</td><td>引擎 voice 预设</td><td>整首的声线</td></tr>' +
+        '<tr><td>速度 / 拍号 / 调</td><td>界面上填</td><td>BPM / 拍号 / 调性</td></tr>' +
+        '<tr><td>总时长</td><td>界面上填</td><td><b>硬指标</b>，给短了唱不完</td></tr>' +
+        '</table><div class="mus-guide-p" style="margin-top:5px">三层 可以 叠着 用：<code>[Chorus｜男女粤语和声对唱]</code> 下面 再写 <code>(full band, bright brass)</code> 完全 没问题。</div>') +
+      sec('标准 结构 骨架 (照 着 填 词)', '<div class="mus-guide-skel">' +
+        '[Intro]<br>[Verse 1]<br>[Pre-Chorus]<br>[Chorus]<br>[Verse 2]<br>' +
+        '[Pre-Chorus]<br>[Chorus]<br>[Bridge]<br>[Chorus]<br>[Outro]' +
+        '</div><div class="mus-guide-p" style="margin-top:4px">Intro / Outro 留空 · Verse 与 Chorus 各 4~6 行 · Pre-Chorus 2~4 行 · Bridge 4 行。' +
+        '「段落」按钮 里 还有 精简 7 段 / 副歌直起 / 蓄力 / 带过门 等 变体。</div>') +
       sec('器乐段 · 下面留空', tagRows([
         ['intro', '前奏', '0'], ['instrumental', '器乐段', '0'], ['interlude', '间奏', '0'],
         ['break', '停顿段', '0'], ['drop', '爆点段', '0'], ['outro', '尾奏', '0'],
@@ -5544,7 +5569,8 @@ function bindMusicCreate() {
         '<div class="mus-guide-tags">' +
         ['男声', '女声', '合唱', '对唱', '轻哼', '说唱', '清唱', '童声', '低沉', '沙哑', '气声',
          '温柔', '清亮', '空灵', '磁性', '耳语', '呐喊', '吟唱', '粤语', '国语', '英文']
-          .map(v => '<span>' + v + '</span>').join('') + '</div>') +
+          .map(v => '<span>' + v + '</span>').join('') + '</div>' +
+        '<div class="mus-guide-p">限制：词表外 的 词 等于 没写（引擎 收不到）；粤语 建议 同时 勾「转粤拼」。</div>') +
       sec('制作说明 · 段落里的括号', '<div class="mus-guide-p">写这段怎么演：乐器、编制、唱法。<b>括号里的字不会被唱出来</b>（实测过，中英文都安全）。</div>' +
         '<div class="mus-guide-tags">' +
         ['(soft guitar arpeggio)', '(warm pad, no drums)', '(building drums, rising synth)',
@@ -5552,14 +5578,15 @@ function bindMusicCreate() {
          '(acapella)', '(fade out)', '(half time, heavy drums)', '(choir unison, all voices)',
          '(male lead, female backing)', '(call and response)', '(layered harmonies)',
          '(whispered)', '(spoken word)']
-          .map(v => '<span>' + v + '</span>').join('') + '</div>') +
+          .map(v => '<span>' + v + '</span>').join('') + '</div>' +
+        '<div class="mus-guide-p">限制：括号 <b>必须 成对</b>（没闭合 会 被 当歌词 唱出来）；这是 软提示，模型 理解 程度 取决于 描述 准不 准。</div>') +
       sec('五条规矩', '<ol class="mus-guide-ol">' +
         '<li>只用<b>英文</b>标记（引擎只认英文，中文会被当歌词）</li>' +
         '<li>标记<b>单独一行</b>，里面不要写秒数（<code>[outro 6s]</code> 会被唱出来）</li>' +
         '<li>器乐段下面留空（留了词就变成唱段）</li>' +
         '<li>同一个功能用同一个标记（副歌都叫 chorus）</li>' +
         '<li>各段行数别差太远（最长 ≤ 最短 × 2），否则词多的那段会被挤</li>' +
-        '</ol>') +
+        '</ol><div class="mus-guide-p">不能 标的：段落时长（<code>[outro 6s]</code> 不被识别）、中文 标记（<code>[副歌]</code> 引擎 看不懂）、标记 里 写 词、括号 没闭合。</div>') +
       sec('时长', '<div class="mus-guide-p">勾「自动时长」时按<b>字数 + 换气 + 段落结构 + BPM</b>算：折行不影响时长，慢歌自动要更多（88 BPM 的 190 秒 ≈ 76 BPM 的 240 秒）。手动时长是硬指标，给短了就是唱不完。</div>') +
       sec('完整文档', '<div class="mus-guide-p">仓库里：<code>docs/歌词写作规范.md</code>（含曲风结构模板、常见坑、FAQ）</div>');
     btn.onclick = (e) => {
